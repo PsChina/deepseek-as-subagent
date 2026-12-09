@@ -11,7 +11,7 @@ import re
 from contextlib import suppress
 from pathlib import Path
 
-from . import session_gc, session_io
+from . import session_gc, session_io, session_lease
 
 SESSIONS_DIRECTORY: Path | None = None  # tests override; default is under HOME
 MAX_SESSIONS_PER_WORKSPACE = session_gc.MAX_SESSIONS_PER_WORKSPACE
@@ -125,6 +125,18 @@ def load_messages(workspace: Path, session_id: str) -> list[dict] | None:
     if value is None:
         value = session_io.read_private_gzip_json(directory / f"{session_id}.messages.json.gz", MAX_STORED_FILE_BYTES)
     return value if isinstance(value, list) else None
+
+
+def load_snapshot(workspace: Path, session_id: str) -> tuple[dict | None, list[dict] | None, bool]:
+    """Read metadata and transcript under the same scope lock."""
+    if not valid_id(session_id):
+        return None, None, False
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return None, None, False
+    with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
+        busy = session_lease.is_busy(directory, session_id)
+        return load_meta(workspace, session_id), load_messages(workspace, session_id), busy
 
 
 def _read_valid_meta_entry(path: Path) -> tuple[float, dict] | None:

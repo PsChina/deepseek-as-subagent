@@ -163,7 +163,8 @@ def _delete_cid_records(records: list[dict], active_ids: set[str], dry_run: bool
         by_scope.setdefault(rec["scope"], []).append(rec["sid"])
     deleted, freed, all_gone = 0, 0, True
     for scope, sids in by_scope.items():
-        res = session_gc.delete_sessions(scope, sids, active_ids, dry_run=dry_run)
+        res = session_gc.delete_sessions(scope, sids, active_ids, dry_run=dry_run,
+            expected_ages={rec['sid']: rec['updated_at'] for rec in records if rec['scope'] == scope})
         deleted += len(res["deleted_ids"])  # type: ignore[arg-type]
         freed += int(res["freed_bytes"])  # type: ignore[arg-type]
         all_gone = all_gone and not bool(res["skipped_live"])

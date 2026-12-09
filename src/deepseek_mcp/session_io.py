@@ -164,7 +164,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 @contextmanager
-def advisory_lock(lock_path: Path) -> Iterator[None]:
+def advisory_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[None]:
     """Cross-process exclusive POSIX flock on an owned non-symlink lock file."""
     if os.name == "nt":
         raise OSError("POSIX advisory lock is unavailable on Windows")
@@ -178,7 +178,7 @@ def advisory_lock(lock_path: Path) -> Iterator[None]:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise OSError("lock file is unsafe")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:

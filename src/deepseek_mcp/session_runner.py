@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from . import agent_loop, session_gc, session_host_sync, session_io, session_store, session_trace
+from . import agent_loop, session_gc, session_host_sync, session_io, session_lease, session_store, session_trace
 from .config import Config
 from .provider_retry import AgentBudgetExceeded, MutationOutcomeError, ProviderOutputError
 
@@ -294,9 +294,33 @@ def run_agent(task: str, config: Config, *, session_id: str | None = None, **kwa
     """Drop-in for ``agent_loop.run_agent`` that records a resumable session."""
     resume = RESUME.get()
     history = [dict(item) for item in resume.history] if resume else None
-    if not session_store.enabled():
+    if not session_store.enabled() and resume is None:
         return agent_loop.run_agent(task, config, history=history, **kwargs)
     recorder = SessionRecorder(config, task, session_id, resume)
+    scope = session_store.scope_directory(config.workspace, create=True)
+    if scope is None:
+        raise agent_loop.AgentLoopError("private session storage is unavailable")
+    try:
+        with session_lease.acquire(scope, recorder.session_id):
+            if resume is not None:
+                _validate_current_resume(config.workspace, resume, scope)
+            elif session_store.load_meta(config.workspace, recorder.session_id) is not None:
+                raise agent_loop.AgentLoopError("session ID is already in use")
+            return _run_recorded(recorder, task, config, history, kwargs)
+    except BlockingIOError:
+        raise agent_loop.AgentLoopError("session is active in another process") from None
+
+
+def _validate_current_resume(workspace: Path, resume: ResumeRequest, scope: Path) -> None:
+    sid = str(resume.meta["session_id"])
+    with session_io.advisory_lock(session_gc.scope_lock_path(scope)):
+        meta = session_store.load_meta(workspace, sid)
+        messages = session_store.load_messages(workspace, sid)
+        if meta != dict(resume.meta) or not messages or session_store.sanitize_history_for_resume(messages) != list(resume.history):
+            raise agent_loop.AgentLoopError("session changed since resume preparation; load it again")
+
+
+def _run_recorded(recorder: SessionRecorder, task: str, config: Config, history, kwargs) -> dict:
     recorder.start()
     try:
         result = agent_loop.run_agent(task, config, recorder=recorder, history=history, **kwargs)
