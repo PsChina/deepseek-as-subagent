@@ -42,6 +42,7 @@ class ExperimentalSessionIndex:
                     owner TEXT,
                     checkpoint TEXT NOT NULL DEFAULT '{}',
                     pending TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1)),
                     PRIMARY KEY(scope, sid)
                 )
             """)
@@ -61,7 +62,7 @@ class ExperimentalSessionIndex:
     def snapshot(self, scope: str, sid: str) -> dict | None:
         row = self.db.execute(
             "SELECT revision,owner,checkpoint,pending FROM sessions "
-            "WHERE scope=? AND sid=?", (scope, sid)
+            "WHERE scope=? AND sid=? AND deleted=0", (scope, sid)
         ).fetchone()
         if row is None:
             return None
@@ -77,7 +78,7 @@ class ExperimentalSessionIndex:
         self._change(
             "UPDATE sessions SET owner=?,revision=revision+1 "
             "WHERE scope=? AND sid=? AND revision=? "
-            "AND owner IS NULL AND pending IS NULL",
+            "AND owner IS NULL AND pending IS NULL AND deleted=0",
             (owner, scope, sid, expected_revision),
         )
         return Lease(scope, sid, expected_revision + 1, owner)
@@ -132,8 +133,9 @@ class ExperimentalSessionIndex:
 
     def delete(self, scope: str, sid: str, expected_revision: int) -> None:
         self._change(
-            "DELETE FROM sessions WHERE scope=? AND sid=? AND revision=? "
-            "AND owner IS NULL AND pending IS NULL",
+            "UPDATE sessions SET deleted=1,checkpoint='{}',revision=revision+1 "
+            "WHERE scope=? AND sid=? AND revision=? "
+            "AND owner IS NULL AND pending IS NULL AND deleted=0",
             (scope, sid, expected_revision),
         )
 
