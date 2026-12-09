@@ -182,7 +182,7 @@ def _ace_applies_to_object(flags: int) -> bool:
     return not bool(flags & _INHERIT_ONLY)
 
 
-def _validate_aces(dacl: int, allowed: list[int]) -> None:
+def _validate_aces(dacl: int, allowed: list[int], *, confidential: bool = False) -> None:
     acl = ctypes.cast(dacl, ctypes.POINTER(_Acl)).contents
     for index in range(acl.ace_count):
         pointer = ctypes.c_void_p()
@@ -195,7 +195,7 @@ def _validate_aces(dacl: int, allowed: list[int]) -> None:
             or not _ace_applies_to_object(header.ace_flags)
         ):
             continue
-        if not mask & _MUTATING_ACCESS:
+        if not confidential and not mask & _MUTATING_ACCESS:
             continue
         if header.ace_type != _ALLOW_ACE:
             raise WindowsAclError("unsupported write-capable Windows ACL entry")
@@ -206,7 +206,7 @@ def _validate_aces(dacl: int, allowed: list[int]) -> None:
             )
 
 
-def validate_private_handle(handle: int) -> None:
+def validate_private_handle(handle: int, *, confidential: bool = False) -> None:
     """Require a trusted token owner and no foreign write-capable allow ACE."""
     _require_windows()
     owner = ctypes.c_void_p()
@@ -232,7 +232,7 @@ def validate_private_handle(handle: int) -> None:
             )
         if not dacl.value:
             raise WindowsAclError("Windows path has an unrestricted DACL")
-        _validate_aces(dacl.value, allowed)
+        _validate_aces(dacl.value, allowed, confidential=confidential)
         del token_owner_buffer, buffers
     finally:
         if descriptor.value and _LOCAL_FREE(descriptor):

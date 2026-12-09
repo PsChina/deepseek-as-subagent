@@ -191,7 +191,7 @@ def _open_directory(path: Path) -> _Directory:
         raise
 
 
-def _open_child(parent: _Directory, name: str) -> int:
+def _open_child(parent: _Directory, name: str, *, confidential: bool = False) -> int:
     if ntpath.basename(name) != name or name in {"", ".", ".."}:
         raise WindowsPathError("Windows child path name is invalid")
     if _final_path(parent.handle) != parent.expected:
@@ -201,6 +201,8 @@ def _open_child(parent: _Directory, name: str) -> int:
     try:
         _validate_handle(handle, expected, directory=False)
         _validate_acl(handle)
+        if confidential:
+            windows_acl.validate_private_handle(handle, confidential=True)
         if _final_path(parent.handle) != parent.expected:
             raise WindowsPathError("Windows parent directory changed during access")
         return handle
@@ -296,13 +298,15 @@ def _read_descriptor(descriptor: int, max_bytes: int) -> bytes:
 
 
 def read_regular(
-    path: Path, *, max_bytes: int = MAX_PRIVATE_FILE_BYTES
+    path: Path, *, max_bytes: int = MAX_PRIVATE_FILE_BYTES, confidential: bool = False
 ) -> tuple[bytes, os.stat_result]:
     """Read a private regular file from the same validated Windows handle."""
     parent = _open_directory(path.parent)
     descriptor = -1
     try:
-        handle = _open_child(parent, path.name)
+        if confidential:
+            windows_acl.validate_private_handle(parent.handle, confidential=True)
+        handle = _open_child(parent, path.name, confidential=confidential)
         descriptor = _descriptor(handle)
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:

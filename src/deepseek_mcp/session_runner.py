@@ -297,7 +297,7 @@ def _register_host_best_effort(meta_copy: dict) -> None:
 
 def mark_session_cancelled(workspace: Path, session_id: str) -> None:
     """Update persisted session status to cancelled when late cancellation wins."""
-    if os.name == "nt" or not session_store.valid_id(session_id):
+    if not session_store.valid_id(session_id):
         return
     scope = session_store.scope_directory(workspace, create=False)
     if scope is None:

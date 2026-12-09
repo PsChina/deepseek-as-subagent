@@ -389,8 +389,6 @@ def run_global_gc(
     """Enforce global byte budget (compressing always; deleting only when opted in)."""
     if not _claim_global_gc_slot(force):
         return {"skipped": True}
-    if os.name == "nt":
-        return {"archived": 0, "deleted": 0, "tx_dirs_removed": 0}
     clock = time.time() if now is None else now
     delete_ok = auto_delete_enabled() if allow_delete is None else allow_delete
     summary = {"archived": 0, "deleted": 0, "tx_dirs_removed": 0}
@@ -408,9 +406,6 @@ def run_global_gc(
 
 
 def start_background_startup_gc(sessions_root: Path, transactions_root: Path, active_ids_fn) -> None:
-    if os.name == "nt":
-        return
-
     def _worker() -> None:
         from . import session_host_sync
         try:

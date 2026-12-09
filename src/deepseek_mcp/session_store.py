@@ -24,9 +24,14 @@ _enabled = False
 
 
 def enable() -> None:
-    """Turn recording on for this process (never on Windows: no private-path proof)."""
+    """Turn recording on; Windows requires a confidential local storage root."""
     global _enabled
-    _enabled = os.name != "nt" and os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
+    _enabled = os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
+    if _enabled and os.name == "nt":
+        try:
+            _enabled = session_io.ensure_private_dir(sessions_root()) is not None
+        except OSError:
+            _enabled = False
 
 
 def disable() -> None:
@@ -148,8 +153,11 @@ def load_snapshot(workspace: Path, session_id: str) -> tuple[dict | None, list[d
     if directory is None:
         return None, None, False
     with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
+        meta = load_meta(workspace, session_id)
+        if meta is None:
+            return None, None, False
         busy = session_lease.is_busy(directory, session_id)
-        return load_meta(workspace, session_id), load_messages(workspace, session_id), busy
+        return meta, load_messages(workspace, session_id), busy
 
 
 def _read_valid_meta_entry(path: Path) -> tuple[float, dict] | None:
