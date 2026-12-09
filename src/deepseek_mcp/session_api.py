@@ -398,7 +398,9 @@ def _execute_delete(
     listed = session_store.list_meta(workspace, 0)
     ages = {str(m['session_id']): float(m.get('updated_at') or 0) for m in listed}
     targets = _select_delete_targets(workspace, id_set, conv, needle, cutoff, archived_only, live_ids, caller_conv, allow_cross)
-    res = session_gc.delete_sessions(scope, targets, live_ids, dry_run=dry_run, expected_ages=ages)
+    revisions = {str(m["session_id"]): m.get("revision", 0) for m in listed}
+    res = session_gc.delete_sessions(scope, targets, live_ids, dry_run=dry_run,
+                                     expected_ages=ages, expected_revisions=revisions)
     return _json({"ok": True, "dry_run": dry_run, "deleted_count": len(res["deleted_ids"]), **res})  # type: ignore[arg-type]
 
 

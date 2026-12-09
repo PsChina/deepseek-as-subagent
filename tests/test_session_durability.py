@@ -129,6 +129,22 @@ with session_lease.acquire(Path(sys.argv[1]), sys.argv[2]):
                 session_recovery._evidence(object(), PENDING, False)
             self.assertIn("not machine-verified", session_recovery._evidence(object(), PENDING, True))
 
+    def test_same_timestamp_changed_revision_cannot_be_deleted(self):
+        old = dict(self.meta)
+        session_store.save(self.workspace, dict(old), MESSAGES + [
+            {"role": "assistant", "content": "changed"}], maintenance=False)
+        result = session_gc.delete_sessions(
+            self.scope, [SID], set(), expected_ages={SID: old["updated_at"]},
+            expected_revisions={SID: old["revision"]})
+        self.assertEqual(result["skipped_live"], [SID])
+        self.assertIsNotNone(session_store.load_meta(self.workspace, SID))
+
+    def test_empty_scope_retained_during_new_session_preparation(self):
+        with session_lease.acquire(self.scope, "abcdef654321"):
+            session_gc.delete_sessions(self.scope, [SID], set())
+            session_gc.run_global_gc(self.root, None, set(), force=True)
+            self.assertTrue(self.scope.is_dir())
+
     def test_pending_session_evidence_survives_automatic_cleanup(self):
         meta = dict(self.meta, pending_effect=PENDING, status="interrupted",
                     updated_at=time.time() - 100000)

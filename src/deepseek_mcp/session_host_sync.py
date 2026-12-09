@@ -97,7 +97,8 @@ def _collect_one_meta(scope: Path, meta_path: Path, groups: dict[str, list[dict]
     except (OSError, TypeError, ValueError):
         return
     host_kind = str(meta.get("host_kind") or "unknown").strip().lower()
-    groups.setdefault(cid, []).append({"scope": scope, "sid": sid, "updated_at": updated_at, "host_kind": host_kind})
+    groups.setdefault(cid, []).append({"scope": scope, "sid": sid, "updated_at": updated_at, "host_kind": host_kind,
+                                    "revision": meta.get("revision", 0)})
 
 
 def _collect_sessions(sessions_root: Path) -> dict[str, list[dict]]:
@@ -165,7 +166,8 @@ def _delete_cid_records(records: list[dict], active_ids: set[str], dry_run: bool
     for scope, sids in by_scope.items():
         res = session_gc.delete_sessions(scope, sids, active_ids, dry_run=dry_run,
             expected_ages={rec['sid']: rec['updated_at'] for rec in records if rec['scope'] == scope},
-            preserve_recovery=True)
+            preserve_recovery=True,
+            expected_revisions={rec["sid"]: rec.get("revision", 0) for rec in records if rec["scope"] == scope})
         deleted += len(res["deleted_ids"])  # type: ignore[arg-type]
         freed += int(res["freed_bytes"])  # type: ignore[arg-type]
         all_gone = all_gone and not bool(res["skipped_live"])

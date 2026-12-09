@@ -262,7 +262,7 @@ class SessionRecorder:
                     self.meta["truncated"] = self.meta["truncated"] or truncated
                 else:
                     stored = None
-            self._persist(stored)
+            self._persist(stored, required=error is None)
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(self.session_id, None)
