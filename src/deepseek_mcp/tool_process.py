@@ -379,6 +379,7 @@ def _completed_mutation_record(
 def _launch_tool_call(
     config, name: str, arguments: dict, budget: MutationBudget,
     max_bash_timeout: int, lease_fd: int | None, seconds: float,
+    transaction_id: str | None = None,
 ) -> _ActiveTool:
     assert config.expected_workspace_identity is not None
     try:
@@ -389,7 +390,9 @@ def _launch_tool_call(
         raise AgentLoopError(
             "workspace identity changed since delegation started"
         ) from None
-    transaction_id = uuid.uuid4().hex
+    transaction_id = transaction_id or uuid.uuid4().hex
+    if len(transaction_id) != 32 or any(ch not in "0123456789abcdef" for ch in transaction_id):
+        raise AgentLoopError("invalid internal transaction identifier")
     request = _encoded_request(
         config, name, arguments, budget, max_bash_timeout, transaction_id
     )
@@ -454,6 +457,7 @@ def execute_in_subprocess(
     cancel_signal,
     deadline: Deadline,
     outcome_reporter: Callable[[MutationRecord], None] | None = None,
+    *, transaction_id: str | None = None,
 ) -> str:
     """Execute one tool and kill its process group at cancellation/deadline."""
     remaining = deadline_remaining(deadline)
@@ -461,7 +465,8 @@ def execute_in_subprocess(
         raise AgentLoopError("run time budget exceeded")
     if name in MUTATION_TOOL_NAMES: budget = ensure_mutation_budget_for_tool(budget, config)
     active = _launch_tool_call(
-        config, name, arguments, budget, max_bash_timeout, lease_fd, remaining
+        config, name, arguments, budget, max_bash_timeout, lease_fd, remaining,
+        **({"transaction_id": transaction_id} if transaction_id is not None else {}),
     )
     result: str | None = None
     failure: BaseException | None = None

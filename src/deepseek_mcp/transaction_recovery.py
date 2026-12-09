@@ -54,7 +54,7 @@ def _clear_records(config: Config, ids: list[str], *, force: bool) -> None:
         ) from None
 
 
-def require_no_pending(config: Config) -> None:
+def require_no_pending(config: Config, *, strict_resume: bool = False) -> None:
     """Clear prior mutation records so delegation is never blocked by them.
 
     Consistent/superseded records are pruned; unexplained (`uncertain`) records
@@ -66,6 +66,8 @@ def require_no_pending(config: Config) -> None:
         return
     ack_ids = [str(r["transaction_id"]) for r in records if r["status"] in ACKNOWLEDGEABLE]
     unexplained = [r for r in records if r["status"] not in ACKNOWLEDGEABLE]
+    if strict_resume and unexplained:
+        raise TransactionRecoveryError("unexplained mutation journal entries block session resume; inspect get_deepseek_recovery")
     _clear_records(config, ack_ids, force=False)
     if not unexplained:
         return

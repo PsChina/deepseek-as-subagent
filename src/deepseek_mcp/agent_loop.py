@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -362,8 +363,11 @@ def _checkpoint(state: _AgentState, *, pending_effect: dict | None = None) -> No
 
 
 def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
-    if tool_call.function.name in {"Write", "Edit", "NotebookEdit", "Bash"}:
-        _checkpoint(state, pending_effect={"id": tool_call.id, "tool": tool_call.function.name})
+    transaction_id = None
+    if state.recorder is not None and tool_call.function.name in {"Write", "Edit", "NotebookEdit", "Bash"}:
+        transaction_id = uuid.uuid4().hex
+        _checkpoint(state, pending_effect={"id": tool_call.id, "tool": tool_call.function.name,
+                                          "transaction_id": transaction_id})
     remaining = _remaining_seconds(state.deadline)
     state.tool_calls += 1
     result = _execute_one_tool(
@@ -376,6 +380,7 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
         cancel_signal=state.controls.cancel,
         deadline=state.deadline,
         outcome_reporter=state.mutations.add,
+        **({"transaction_id": transaction_id} if transaction_id is not None else {}),
     )
     if tool_call.function.name == "Bash":
         record_bash_result(state.bash_outcome, result, turn)
@@ -398,6 +403,7 @@ def _execute_one_tool(
     cancel_signal: CancellationSignal | None = None,
     deadline: Deadline | None = None,
     outcome_reporter: Callable[[MutationRecord], None] | None = None,
+    transaction_id: str | None = None,
 ) -> str:
     tool_name = tool_call.function.name
     try:
@@ -424,6 +430,7 @@ def _execute_one_tool(
                 cancel_signal,
                 deadline,
                 outcome_reporter,
+                **({"transaction_id": transaction_id} if transaction_id is not None else {}),
             )
         return execute_tool(tool_name, args, config, **kwargs)
     except ResourceBudgetExceeded as exc:

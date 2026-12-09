@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_loop import AgentLoopCancelled, AgentLoopError, CancellationSignal
-from .session_runner import mark_session_cancelled, run_agent
+from .session_runner import RESUME, mark_session_cancelled, run_agent
 from .config import Config
 from .mutation_outcome import mutation_failure_message, records_from_result
 from .handoff import build_handoff
@@ -445,7 +445,10 @@ class DeepSeekJobManager:
     ) -> WorkspaceExecutionLease:
         lease = self._acquire_workspace_lease_locked(config)
         try:
-            require_no_pending(config)
+            if RESUME.get() is not None:
+                require_no_pending(config, strict_resume=True)
+            else:
+                require_no_pending(config)
         except TransactionRecoveryError as error:
             self._release_workspace_lease_locked(lease)
             raise JobError(str(error)) from None

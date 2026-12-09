@@ -9,7 +9,7 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
-from . import session_gc, session_store
+from . import session_gc, session_store, session_recovery
 from .model_selection import ModelChoice
 from .session_runner import (
     ORIGIN,
@@ -111,7 +111,7 @@ def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, 
     if meta is None:
         return "unknown session id for this workspace"
     if meta.get("pending_effect"):
-        return "an interrupted side effect requires independent workspace recovery; inspect get_deepseek_recovery and start a new delegation after reconciliation"
+        return "an interrupted side effect requires reconciliation; inspect get_deepseek_recovery and call reconcile_deepseek_session with the current revision"
     if meta.get("status") == "running" and not meta.get("checkpoint_version"):
         return "legacy interrupted session has no durable checkpoint; inspect the workspace before starting a new delegation"
     if meta.get("contract_bound"):
@@ -425,6 +425,23 @@ def register_session_tools(mcp, delegate, coding_profile, readonly_profile, codi
     ) -> str:
         """Continue a finished readonly session with Read/Glob/Grep only."""
         return await _resume_session(delegate, coding_profile, readonly_profile, session_id, message, model, conversation_id, allow_cross_conversation, ctx, "readonly")
+
+    @mcp.tool(annotations=_DESTRUCTIVE_LOCAL)
+    def reconcile_deepseek_session(
+        session_id: str, expected_revision: int, conversation_id: str = "",
+        allow_cross_conversation: bool = False, independent_host_review: bool = False,
+    ) -> str:
+        """Reconcile an interrupted effect without executing it. Host review is an explicit attestation, not proof."""
+        caller, error = _effective_caller_conversation(conversation_id, allow_cross_conversation)
+        if error:
+            return _json({"ok": False, "error": error})
+        try:
+            return _json(session_recovery.recover(
+                load_recovery_config(), session_id, expected_revision, caller,
+                allow_cross_conversation, SERVER_INSTANCE_ID, independent_host_review,
+            ))
+        except (OSError, RuntimeError, ValueError) as failure:
+            return _json({"ok": False, "error": str(failure)})
 
     @mcp.tool(annotations=_DESTRUCTIVE_LOCAL)
     def delete_deepseek_sessions(
