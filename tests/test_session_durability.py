@@ -90,6 +90,45 @@ with session_lease.acquire(Path(sys.argv[1]), sys.argv[2]):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(session_store.load_snapshot(self.workspace, SID)[2])
 
+    def test_four_processes_contend_without_lost_updates(self):
+        code = r"""
+import sys, time
+from pathlib import Path
+from deepseek_mcp import session_lease
+scope, sid, counter = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+for _ in range(20):
+    until = time.monotonic() + 20
+    while True:
+        try:
+            with session_lease.acquire(scope, sid):
+                n = int(counter.read_text(encoding="ascii"))
+                time.sleep(0.002)
+                counter.write_text(str(n + 1), encoding="ascii")
+            break
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.005)
+"""
+        counter = self.scope / "contention-counter"
+        counter.write_text("0", encoding="ascii")
+        workers = []
+        try:
+            for _ in range(4):
+                workers.append(subprocess.Popen(
+                    [sys.executable, "-c", code, str(self.scope), SID, str(counter)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            for worker in workers:
+                _, stderr = worker.communicate(timeout=60)
+                self.assertEqual(worker.returncode, 0, stderr.decode(errors="replace"))
+            self.assertEqual(counter.read_text(encoding="ascii"), "80")
+            self.assertFalse(session_store.load_snapshot(self.workspace, SID)[2])
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.communicate(timeout=10)
+
     def test_os_releases_lease_after_abrupt_process_exit(self):
         code = """
 import os, sys

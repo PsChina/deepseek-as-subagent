@@ -420,6 +420,14 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 
 参见 [SQLite 评估与恢复设计](docs/session-consistency-evaluation.md)。现阶段生产路径采用原生锁和兼容的文件格式，SQLite 仍为实验；续做开启新的任务预算，不承诺任意 Bash 副作用的自动精确一次执行。
 
+### 升级与恢复流程
+
+1. 升级前关闭所有旧版 DeepSeek MCP 进程；旧版与新版混合写入不共享新版会话租约协议。
+2. 备份私有 sessions 目录。已完成的旧版 JSON 和 gzip 会话可继续读取，在下一次成功保存时升级格式；没有持久检查点的旧版中断会话不自动续做。
+3. Windows 使用本地 NTFS 卷并保证目录 ACL 私密；不安全 ACL、重解析点或不支持的卷会被拒绝。如需关闭会话记录，明确设置 `DEEPSEEK_SESSIONS=off`，但未记录的执行无法进行崩溃恢复。
+4. 崩溃后先查看 `get_deepseek_session` 和 `get_deepseek_recovery`。存在未决副作用时，使用精确版本号进行核对再续做。宿主独立核查不等于机器验证，不自动重放任意 Bash 副作用。
+5. 检查点是副作用执行前及工具返回后的有界完整快照，相同检查点不重复写盘，发布期间保留上一份已提交历史。恢复不重启已崩溃进程，也不继承其旧任务预算。
+
 ## TODO（等待 CI 与平台验收）
 
 - [ ] **Windows 会话持久化：** 复用现有安全文件 I/O，验证仅所有者可访问的 ACL 权限。

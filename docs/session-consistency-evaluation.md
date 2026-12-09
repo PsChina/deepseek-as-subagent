@@ -55,3 +55,17 @@ The production path intentionally keeps the existing JSON/gzip format rather tha
 A pending side effect stores a transaction ID selected before child launch. The recovery MCP operation acquires the workspace and session leases, checks ownership and expected revision, matches the exact journal record and appends a recovery result without replay. Unknown or conflicting journal results remain blocked; missing evidence requires explicit independent host attestation. Ordinary delegation cleanup refuses to clear journal records matching a recoverable pending session. Automatic session deletion and host deletion sync preserve such pending sessions. Explicit deletion or acknowledgement remains an operator decision. Contract-bound sessions remain non-resumable. Resume starts a new bounded delegation, not an automatic continuation of an interrupted process or its exact resource counters.
 
 Windows uses explicit protected DACLs at creation and validates foreign read as well as write access before storing or reading transcript bytes. SYSTEM and administrators are trusted. Host deletion probes remain POSIX-only. The full OS/Python CI matrix and real Windows ACL/process tests are acceptance gates; no passing result is asserted here.
+
+## Acceptance matrix for maintainers
+
+| Gate | Regression evidence required |
+| --- | --- |
+| Native lease / ownership | Real subprocess exclusion and abrupt exit, four-process 80-update contention, stale revision / same-timestamp deletion, scope retention during initialization |
+| Windows confidentiality | Real Windows foreign-read ACE denial, safe reads/writes and lock release on Windows CI |
+| Process crash | Actual tool subprocess and journal with injected provider responses; terminate before tool dispatch, after a real edit and before post-effect checkpoint, and after the durable tool response |
+| No blind replay | Match the exact transaction ID and file digest; resume with a fresh provider response without re-running the completed tool; unknown or conflicting effects require independent review |
+| Upgrade | Read legacy JSON and gzip, publish a revision and digest on next save, retain the previous committed snapshot on publication failure |
+| Disk overhead | Skip duplicate transcript/intent checkpoints; ordinary hot snapshots reuse verified raw bytes; no wall-clock performance claim without measurement |
+| Terminal failure | Persistence errors after mutation report the transaction ID and DO NOT RETRY, not a false success |
+
+Tests are intended to execute in the existing OS/Python CI matrix; a queued or cancelled run is not acceptance evidence. Do not mark README TODOs complete until a full run against the final commit is green. Keep the PR unmerged if platform acceptance is unavailable. Mixed-version writers are not supported; stop older servers before upgrade and back up the private session store. The experimental SQLite index remains evaluation-only.
