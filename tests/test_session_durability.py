@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from deepseek_mcp import session_gc, session_io, session_lease, session_recovery, session_store
+from deepseek_mcp import session_gc, session_io, session_lease, session_recovery, session_store, transaction_recovery
 from deepseek_mcp.session_runner import ResumeRequest, _validate_current_resume
 from deepseek_mcp.agent_loop import AgentLoopError
 
@@ -128,6 +128,27 @@ with session_lease.acquire(Path(sys.argv[1]), sys.argv[2]):
             with self.assertRaises(session_recovery.RecoveryBlocked):
                 session_recovery._evidence(object(), PENDING, False)
             self.assertIn("not machine-verified", session_recovery._evidence(object(), PENDING, True))
+
+    def test_pending_session_evidence_survives_automatic_cleanup(self):
+        meta = dict(self.meta, pending_effect=PENDING, status="interrupted",
+                    updated_at=time.time() - 100000)
+        session_store.save(self.workspace, meta, MESSAGES + [BATCH], maintenance=False)
+        with patch.dict(os.environ, {"DEEPSEEK_SESSION_TTL_DAYS": "1"}):
+            session_gc.enforce_workspace_limits(self.scope, set(), max_sessions=0,
+                                                max_bytes=1, allow_delete=True)
+        self.assertIsNotNone(session_store.load_meta(self.workspace, SID))
+        self.assertEqual(session_gc.delete_sessions(self.scope, [SID], set(),
+                         preserve_recovery=True)["skipped_live"], [SID])
+        record = {"transaction_id": TX, "status": "committed"}
+        config = SimpleNamespace(workspace=self.workspace)
+        with patch.object(transaction_recovery, "_pending", return_value=[record]), \
+             patch.object(transaction_recovery, "_clear_records") as clear:
+            with self.assertRaisesRegex(transaction_recovery.TransactionRecoveryError,
+                                        "reconcile_deepseek_session"):
+                transaction_recovery.require_no_pending(config)
+            clear.assert_not_called()
+        # An explicit, user-filtered deletion is still available.
+        self.assertEqual(session_gc.delete_sessions(self.scope, [SID], set())["deleted_ids"], [SID])
 
     @unittest.skipUnless(os.name == "nt", "real Windows DACL validation")
     def test_windows_rejects_foreign_read_access(self):

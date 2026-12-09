@@ -310,6 +310,7 @@ def mark_session_cancelled(workspace: Path, session_id: str) -> None:
             if isinstance(meta, dict) and meta.get("status") == "completed":
                 meta["status"] = "cancelled"
                 meta["error"] = "cancelled"
+                meta["revision"] = int(meta.get("revision", 0)) + 1
                 meta["updated_at"] = time.time()
                 data = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 session_io.atomic_write_bytes(scope / f"{session_id}.meta.json", data)

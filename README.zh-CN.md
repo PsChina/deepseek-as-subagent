@@ -416,7 +416,7 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 
 ## 会话持久化（实现待验收）
 
-保留 JSON/gzip 存储兼容性，通过每会话原生跨进程锁、单调版本与摘要校验保护续做、删除和清理。副作用执行前保存事务 ID 与意图，执行后保存检查点；中途崩溃保留上一份已提交历史。`reconcile_deepseek_session(session_id, expected_revision)` 根据对应事务日志核对结果，不自动重放工具。无日志的外部副作用需要宿主独立核查并明确确认。请先核对待恢复会话再开始其他委派，避免原有自动清理机制移除日志证据。Windows 仅在本地机密 DACL 验证通过时保存会话，信任当前用户、SYSTEM 和管理员；宿主会话删除同步仍仅限 POSIX。
+保留 JSON/gzip 存储兼容性，通过每会话原生跨进程锁、单调版本与摘要校验保护续做、删除和清理。副作用执行前保存事务 ID 与意图，执行后保存检查点；中途崩溃保留上一份已提交历史。`reconcile_deepseek_session(session_id, expected_revision)` 根据对应事务日志核对结果，不自动重放工具。无日志的外部副作用需要宿主独立核查并明确确认。待恢复会话不会被自动保留策略或宿主同步删除。如果新委派的日志清理将移除匹配证据，系统会阻止委派并要求先核对。显式删除或确认日志仍由操作者决定。Windows 仅在本地机密 DACL 验证通过时保存会话，信任当前用户、SYSTEM 和管理员；宿主会话删除同步仍仅限 POSIX。
 
 参见 [SQLite 评估与恢复设计](docs/session-consistency-evaluation.md)。现阶段生产路径采用原生锁和兼容的文件格式，SQLite 仍为实验；续做开启新的任务预算，不承诺任意 Bash 副作用的自动精确一次执行。
 
