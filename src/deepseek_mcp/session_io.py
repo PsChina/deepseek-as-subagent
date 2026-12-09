@@ -186,7 +186,7 @@ def read_private_gzip_json(path: Path, max_bytes: int = MAX_MESSAGES_BYTES) -> o
         if len(raw) > max_bytes:
             return None
         return json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, zlib.error):
+    except (OSError, ValueError, zlib.error, EOFError):
         return None
 
 

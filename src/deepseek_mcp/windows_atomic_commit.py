@@ -164,6 +164,8 @@ def mark_delete(descriptor: int) -> None:
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     operation = kernel.SetFileInformationByHandle
+    operation.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    operation.restype = wintypes.BOOL
     info = _DispositionInfo(True)
     if not operation(
         msvcrt.get_osfhandle(descriptor), 4,

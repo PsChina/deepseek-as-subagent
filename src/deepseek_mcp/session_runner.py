@@ -227,7 +227,7 @@ class SessionRecorder:
             self.meta["pending_effect"] = pending_effect
             self.meta["truncated"] = self.meta["truncated"] or truncated
         try:
-            self._persist(stored, required=True)
+            self._persist(stored, required=True, maintenance=False)
         except BaseException:
             # An inconclusive post-effect checkpoint must never clear the intent.
             with self._lock:
@@ -267,13 +267,14 @@ class SessionRecorder:
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(self.session_id, None)
 
-    def _persist(self, messages: list[dict] | None, *, required: bool = False) -> None:
+    def _persist(self, messages: list[dict] | None, *, required: bool = False, maintenance: bool = True) -> None:
         with self._lock:
             self.meta["updated_at"] = time.time()
             meta_copy = dict(self.meta)
         try:
-            session_store.save(self.workspace, meta_copy, messages, active_ids=active_session_ids())
+            session_store.save(self.workspace, meta_copy, messages, active_ids=active_session_ids(), maintenance=maintenance)
             with self._lock:
+                self.meta["revision"] = meta_copy.get("revision")
                 if messages is not None:
                     self.meta["archived"] = False
                     self.meta["messages_sha256"] = meta_copy.get("messages_sha256")
@@ -282,7 +283,8 @@ class SessionRecorder:
             if required:
                 raise agent_loop.AgentLoopError("durable session checkpoint failed; execution stopped safely") from error
             return
-        _register_host_best_effort(meta_copy)
+        if maintenance:
+            _register_host_best_effort(meta_copy)
 
 
 def _register_host_best_effort(meta_copy: dict) -> None:

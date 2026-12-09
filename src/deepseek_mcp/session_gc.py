@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -54,8 +55,8 @@ def scope_lock_path(directory: Path) -> Path:
     return directory.parent / f".{directory.name}.lock"
 
 
-def _session_files(directory: Path, sid: str) -> tuple[Path, Path, Path]:
-    return directory / f"{sid}.meta.json", directory / f"{sid}.messages.json", directory / f"{sid}.messages.json.gz"
+def _session_files(directory: Path, sid: str) -> tuple[Path, Path, Path, Path]:
+    return directory / f"{sid}.meta.json", directory / f"{sid}.messages.json", directory / f"{sid}.messages.json.gz", directory / f"{sid}.messages.prev.json"
 
 
 def _session_entry(directory: Path, meta_path: Path) -> dict | None:
@@ -72,7 +73,7 @@ def _session_entry(directory: Path, meta_path: Path) -> dict | None:
     except (OSError, TypeError, ValueError):
         return None
     has_hot = session_io.is_owned_regular(hot_path)
-    for extra in (hot_path, gz_path):
+    for extra in (hot_path, gz_path, directory / f"{sid}.messages.prev.json"):
         if session_io.is_owned_regular(extra):
             with suppress(OSError):
                 size += extra.stat().st_size
@@ -115,7 +116,7 @@ def _mark_meta_archived(meta_path: Path) -> None:
 
 
 def _compress_session_locked(directory: Path, sid: str) -> bool:
-    meta_path, hot_path, gz_path = _session_files(directory, sid)
+    meta_path, hot_path, gz_path, previous = _session_files(directory, sid)
     if not session_io.is_owned_regular(hot_path):
         return False
     try:
@@ -123,12 +124,21 @@ def _compress_session_locked(directory: Path, sid: str) -> bool:
         raw = session_io.read_private_bytes(hot_path, session_io.MAX_MESSAGES_BYTES)
         if raw is None:
             return False
+        meta = session_io.read_private_json(meta_path, session_io.MAX_META_BYTES)
+        if not isinstance(meta, dict):
+            return False
+        digest = meta.get("messages_sha256")
+        if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+            # Hot data may be uncommitted after a crash. Preserve the backup.
+            return False
         session_io.atomic_write_bytes(gz_path, gzip.compress(raw, compresslevel=6))
         if not _same_hot_file(hot_path, before):
             with suppress(OSError):
                 gz_path.unlink()
             return False
         hot_path.unlink()
+        with suppress(OSError):
+            previous.unlink()
     except (OSError, ValueError):
         return False
     _mark_meta_archived(meta_path)
@@ -152,7 +162,7 @@ def _delete_session(directory: Path, sid: str, *, expected_age: float | None = N
             if entry is None or (expected_age is not None and entry["age"] != expected_age):
                 return False
             if not dry_run:
-                for path in _session_files(directory, sid):
+                for path in reversed(_session_files(directory, sid)):
                     with suppress(FileNotFoundError):
                         path.unlink()
             return True
