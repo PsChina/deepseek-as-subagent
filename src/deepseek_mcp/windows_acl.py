@@ -202,6 +202,7 @@ def _validate_aces(dacl: int, allowed: list[int], *, confidential: bool = False)
         offset = _AllowedAce.sid_start.offset
         if not _sid_is_allowed(pointer.value + offset, allowed):
             raise WindowsAclError(
+                "Windows path grants access to another principal" if confidential else
                 "Windows path grants mutation access to another principal"
             )
 

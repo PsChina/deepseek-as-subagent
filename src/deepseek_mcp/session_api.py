@@ -9,7 +9,7 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
-from . import session_gc, session_store, session_recovery
+from . import session_gc, session_store, session_recovery, session_lease
 from .model_selection import ModelChoice
 from .session_runner import (
     ORIGIN,
@@ -39,7 +39,7 @@ _LISTED_FIELDS = (
     "session_id", "status", "conversation_id", "label", "client_name", "host_kind",
     "capability", "model_choice", "runs", "turns", "tool_calls", "tokens",
     "prompt_tokens", "cache_hit_tokens", "archived", "created_at",
-    "updated_at", "first_task", "last_task", "error", "contract_bound",
+    "updated_at", "first_task", "last_task", "error", "contract_bound", "revision", "pending_effect",
 )
 
 
@@ -125,9 +125,9 @@ def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, 
     return None if messages else "no stored conversation (the run was interrupted before it was saved)"
 
 
-def _list_entry(meta: dict, conversation_id: str) -> dict:
+def _list_entry(meta: dict, conversation_id: str, live_ids: set[str] | None = None) -> dict:
     summary = {key: meta.get(key) for key in _LISTED_FIELDS}
-    summary["status"] = _disk_status(meta)
+    summary["status"] = "running" if live_ids and meta.get("session_id") in live_ids else _disk_status(meta)
     summary["ownership"] = compute_ownership(meta, conversation_id, SERVER_INSTANCE_ID)
     summary["context_health"] = context_health(meta)["status"]
     summary["files_read"] = list(meta.get("files_read") or [])[:10]
@@ -142,8 +142,8 @@ def _filter_by_label(listed: list[dict], label: str) -> list[dict]:
     return [m for m in listed if needle in str(m.get("label") or "").lower()]
 
 
-def _partition_entries(filtered: list[dict], caller_conv: str) -> tuple[list[dict], list[dict]]:
-    entries = [_list_entry(meta, caller_conv) for meta in filtered]
+def _partition_entries(filtered: list[dict], caller_conv: str, live_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
+    entries = [_list_entry(meta, caller_conv, live_ids) for meta in filtered]
     mine = [e for e in entries if e["ownership"] != "other_conversation"]
     others = [e for e in entries if e["ownership"] == "other_conversation"]
     return mine, others
@@ -151,12 +151,13 @@ def _partition_entries(filtered: list[dict], caller_conv: str) -> tuple[list[dic
 
 def _build_list_payload(
     listed: list[dict], caller_conv: str, label: str, limit: int, include_other: bool, storage: dict,
+    live_ids: set[str] | None = None,
 ) -> dict:
     filtered = _filter_by_label(listed, label)
-    mine, others = _partition_entries(filtered, caller_conv)
+    mine, others = _partition_entries(filtered, caller_conv, live_ids)
     cap = min(max(limit, 1), 100)
     selected = (mine + others)[:cap] if include_other else mine[:cap]
-    live = [m["session_id"] for m in filtered if active_recorder(str(m.get("session_id"))) is not None]
+    live = [m["session_id"] for m in filtered if (live_ids and m["session_id"] in live_ids) or active_recorder(str(m.get("session_id"))) is not None]
     payload: dict = {
         "ok": True, "recording": session_store.enabled(), "server_instance_id": SERVER_INSTANCE_ID,
         "count": len(selected), "other_conversations_count": len(others),
@@ -176,9 +177,13 @@ def _list_sessions(limit: int, conversation_id: str, label: str, include_other: 
     try:
         listed = session_store.list_meta(workspace, 0)
         storage = session_store.workspace_storage_stats(workspace)
+        scope = session_store.scope_directory(workspace, create=False)
+        live_ids = active_session_ids()
+        if scope is not None:
+            live_ids |= {str(m['session_id']) for m in listed if m.get('status') == 'running' and session_lease.is_busy(scope, str(m['session_id']))}
     except OSError as error:
         return _json({"ok": False, "error": f"sessions unavailable ({type(error).__name__})"})
-    return _json(_build_list_payload(listed, caller_conv, label, limit, include_other, storage))
+    return _json(_build_list_payload(listed, caller_conv, label, limit, include_other, storage, live_ids))
 
 
 def _get_session(

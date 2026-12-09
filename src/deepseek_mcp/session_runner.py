@@ -345,7 +345,7 @@ def _validate_current_resume(workspace: Path, resume: ResumeRequest, scope: Path
         messages = session_store.load_messages(workspace, sid)
         if meta != dict(resume.meta) or not messages or session_store.sanitize_history_for_resume(messages) != list(resume.history):
             raise agent_loop.AgentLoopError("session changed since resume preparation; load it again")
-        if meta.get("pending_effect") or meta.get("contract_bound"):
+        if meta.get("pending_effect") or meta.get("contract_bound") or (meta.get("status") == "running" and not meta.get("checkpoint_version")):
             raise agent_loop.AgentLoopError("session cannot be resumed before recovery or with a prior contract")
 
 

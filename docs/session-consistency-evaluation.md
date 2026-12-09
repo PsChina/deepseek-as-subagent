@@ -47,3 +47,11 @@ The regular CI matrix also discovers these tests.
 The prototype does not verify external effects itself, authorize users,
 protect transcript data, or provide exactly-once execution. It does not
 automatically expire owners, migrate real data, or enable Windows sessions.
+
+## Production implementation in this PR
+
+The production path intentionally keeps the existing JSON/gzip format rather than opening SQLite databases containing secrets before sidecar confidentiality is proven. Per-session native leases are held across recorded execution; maintenance tries the same lease without waiting. Revisions plus the exact metadata and sanitized transcript are rechecked after claim. The metadata digest is the publication point: a previous snapshot remains until the new metadata is durably written. Checkpoints occur at tool boundaries (bounded snapshots, not an append-only delta log).
+
+A pending side effect stores a transaction ID selected before child launch. The recovery MCP operation acquires the workspace and session leases, checks ownership and expected revision, matches the exact journal record and appends a recovery result without replay. Unknown or conflicting journal results remain blocked; missing evidence requires explicit independent host attestation. New delegations may clear old journal records, so reconcile first. Contract-bound sessions remain non-resumable. Resume starts a new bounded delegation, not an automatic continuation of an interrupted process or its exact resource counters.
+
+Windows uses explicit protected DACLs at creation and validates foreign read as well as write access before storing or reading transcript bytes. SYSTEM and administrators are trusted. Host deletion probes remain POSIX-only. The full OS/Python CI matrix and real Windows ACL/process tests are acceptance gates; no passing result is asserted here.

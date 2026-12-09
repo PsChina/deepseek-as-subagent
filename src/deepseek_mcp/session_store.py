@@ -27,11 +27,8 @@ def enable() -> None:
     """Turn recording on; Windows requires a confidential local storage root."""
     global _enabled
     _enabled = os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
-    if _enabled and os.name == "nt":
-        try:
-            _enabled = session_io.ensure_private_dir(sessions_root()) is not None
-        except OSError:
-            _enabled = False
+    # Do not create directories during startup or read-only queries.
+    # A first recording must prove the storage root is safe before work starts.
 
 
 def disable() -> None:

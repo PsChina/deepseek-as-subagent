@@ -414,7 +414,13 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 
 两个卸载器都只移除自己管理的宿主注册，不会删除项目、DeepSeek 配置/API key、日志或账户。
 
-## TODO
+## 会话持久化（实现待验收）
+
+保留 JSON/gzip 存储兼容性，通过每会话原生跨进程锁、单调版本与摘要校验保护续做、删除和清理。副作用执行前保存事务 ID 与意图，执行后保存检查点；中途崩溃保留上一份已提交历史。`reconcile_deepseek_session(session_id, expected_revision)` 根据对应事务日志核对结果，不自动重放工具。无日志的外部副作用需要宿主独立核查并明确确认。请先核对待恢复会话再开始其他委派，避免原有自动清理机制移除日志证据。Windows 仅在本地机密 DACL 验证通过时保存会话，信任当前用户、SYSTEM 和管理员；宿主会话删除同步仍仅限 POSIX。
+
+参见 [SQLite 评估与恢复设计](docs/session-consistency-evaluation.md)。现阶段生产路径采用原生锁和兼容的文件格式，SQLite 仍为实验；续做开启新的任务预算，不承诺任意 Bash 副作用的自动精确一次执行。
+
+## TODO（等待 CI 与平台验收）
 
 - [ ] **Windows 会话持久化：** 复用现有安全文件 I/O，验证仅所有者可访问的 ACL 权限。
 - [ ] **跨进程会话一致性：** 评估 SQLite 共享状态、会话租约与版本校验，防止陈旧续做及误删活跃会话。

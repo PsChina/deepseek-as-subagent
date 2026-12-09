@@ -468,7 +468,13 @@ Claude Code: `./uninstall.sh`. Codex: `bash adapters/codex/uninstall.sh`.
 Each uninstaller removes only its owned host registration. Neither deletes your
 projects, DeepSeek config/API key, logs, or account.
 
-## TODO
+## Session durability (implementation under review)
+
+The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Resolve pending effects before starting another delegation, because the normal delegation path may clear old journal evidence. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Host-deletion sync remains POSIX-only.
+
+See [SQLite evaluation and recovery design](docs/session-consistency-evaluation.md). Native locks and the existing file format are preferred for the current production path; the SQLite experiment is not a transcript backend. Recovery is explicit continuation with a new task budget, not automatic exact-once resumption of arbitrary Bash commands.
+
+## TODO (pending CI and platform acceptance)
 
 - [ ] **Windows session persistence:** reuse secure Windows file I/O and validate owner-only ACLs.
 - [ ] **Cross-process session consistency:** evaluate SQLite for shared session state, leases, and revision checks to prevent stale resumes and deletion of active sessions.

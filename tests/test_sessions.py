@@ -101,7 +101,6 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertEqual(session_store.sanitize_history_for_resume([{"role": "user", "content": "hi"}]), [])
         self.assertEqual(session_store.sanitize_history_for_resume(["bad"]), [])  # type: ignore[list-item]
 
-    @unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
     def test_read_queries_do_not_create_sessions_directory(self) -> None:
         session_store.enable()
         self.assertFalse(self.sessions.exists())
@@ -115,7 +114,6 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertFalse(stats["over_soft_limit"])
         self.assertFalse(self.sessions.exists())
 
-    @unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
     def test_oversized_content_is_truncated_and_marked(self) -> None:
         session_store.enable()
         huge = "x" * (session_store.MAX_STORED_CONTENT_CHARS + 500)
@@ -137,7 +135,6 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertTrue(meta["truncated"])
         self.assertIn("500 characters omitted", messages[2]["content"])
 
-    @unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
     def test_pruning_enforces_max_sessions_per_workspace(self) -> None:
         session_store.enable()
         base = time.time() - 100
@@ -171,7 +168,6 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertNotIn("session_id", result)
         self.assertFalse(self.sessions.exists())
 
-    @unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
     def test_warm_gzip_archival_transparent_load_and_cold_expiry(self) -> None:
         session_store.enable()
         t0 = time.time()
@@ -210,7 +206,6 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertFalse((scope / f"{warm_id}.messages.json.gz").exists())
         self.assertFalse(session_store.load_meta(self.workspace, warm_id)["archived"])  # type: ignore[index]
 
-    @unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
     def test_workspace_and_global_byte_caps_compress_then_delete(self) -> None:
         session_store.enable()
         now = time.time()
@@ -289,7 +284,7 @@ class SessionStoreAndGcTests(unittest.TestCase):
         self.assertIn("[deepseek-mcp context] heavy", formatted)
 
 
-@unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
+@unittest.skipIf(os.name == "nt", "legacy host integration fixtures require POSIX")
 class SessionMcpToolsTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
