@@ -468,6 +468,12 @@ Claude Code: `./uninstall.sh`. Codex: `bash adapters/codex/uninstall.sh`.
 Each uninstaller removes only its owned host registration. Neither deletes your
 projects, DeepSeek config/API key, logs, or account.
 
+## TODO
+
+- [ ] **Windows session persistence:** reuse secure Windows file I/O and validate owner-only ACLs.
+- [ ] **Cross-process session consistency:** evaluate SQLite for shared session state, leases, and revision checks to prevent stale resumes and deletion of active sessions.
+- [ ] **Incremental checkpoints and crash recovery:** persist safe execution checkpoints, reconcile mutation journals before resuming, and avoid replaying completed side effects.
+
 ## License
 
 MIT
