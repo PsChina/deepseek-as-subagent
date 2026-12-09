@@ -163,6 +163,8 @@ def _initial_meta(config: Config, task: str, session_id: str | None, resume: Res
     conv_id, host_kind = _resolve_ownership_pair(prior, origin)
     return {
         "version": 1, "session_id": resolved_sid, "workspace": str(config.workspace),
+        "messages_sha256": prior.get("messages_sha256"), "pending_effect": None,
+        "checkpoint_version": 1,
         "conversation_id": conv_id, "label": origin.label or prior.get("label", ""),
         "server_instance_id": SERVER_INSTANCE_ID, "client_name": origin.client_name or prior.get("client_name", ""),
         "host_kind": host_kind, "capability": config.delegation_capability,
@@ -210,7 +212,27 @@ class SessionRecorder:
     def start(self) -> None:
         with _ACTIVE_LOCK:
             _ACTIVE[self.session_id] = self
-        self._persist(None)
+        try:
+            self._persist(None, required=True)
+        except BaseException:
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(self.session_id, None)
+            raise
+
+    def checkpoint(self, *, pending_effect: dict | None = None) -> None:
+        """Write a durable boundary before effects and after tool responses."""
+        with self._lock:
+            stored, truncated = session_store.storable_messages(list(self.messages))
+            old_pending = self.meta.get("pending_effect")
+            self.meta["pending_effect"] = pending_effect
+            self.meta["truncated"] = self.meta["truncated"] or truncated
+        try:
+            self._persist(stored, required=True)
+        except BaseException:
+            # An inconclusive post-effect checkpoint must never clear the intent.
+            with self._lock:
+                self.meta["pending_effect"] = old_pending or pending_effect
+            raise
 
     def _apply_stats_locked(self, stats: dict[str, Any] | None) -> None:
         if not isinstance(stats, dict):
@@ -245,7 +267,7 @@ class SessionRecorder:
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(self.session_id, None)
 
-    def _persist(self, messages: list[dict] | None) -> None:
+    def _persist(self, messages: list[dict] | None, *, required: bool = False) -> None:
         with self._lock:
             self.meta["updated_at"] = time.time()
             meta_copy = dict(self.meta)
@@ -254,8 +276,11 @@ class SessionRecorder:
             with self._lock:
                 if messages is not None:
                     self.meta["archived"] = False
+                    self.meta["messages_sha256"] = meta_copy.get("messages_sha256")
         except (OSError, ValueError, RuntimeError) as error:
             logger.warning("session record not persisted category=%s", type(error).__name__)
+            if required:
+                raise agent_loop.AgentLoopError("durable session checkpoint failed; execution stopped safely") from error
             return
         _register_host_best_effort(meta_copy)
 

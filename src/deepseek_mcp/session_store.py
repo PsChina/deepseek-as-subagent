@@ -5,6 +5,7 @@ Each session is stored under ``~/.deepseek-mcp/sessions/<workspace-scope>/``:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -92,7 +93,11 @@ def save(
     auto_del = session_gc.auto_delete_enabled()
     with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
         if messages is not None:
-            session_io.atomic_write_bytes(directory / f"{session_id}.messages.json", _encode_json(messages))
+            encoded = _encode_json(messages)
+            if len(encoded) > MAX_STORED_FILE_BYTES:
+                raise ValueError("session transcript exceeds storage limit")
+            meta["messages_sha256"] = hashlib.sha256(encoded).hexdigest()
+            session_io.atomic_write_bytes(directory / f"{session_id}.messages.json", encoded)
             with suppress(OSError):
                 (directory / f"{session_id}.messages.json.gz").unlink()
             meta["archived"] = False
@@ -124,7 +129,15 @@ def load_messages(workspace: Path, session_id: str) -> list[dict] | None:
     value = session_io.read_private_json(directory / f"{session_id}.messages.json", MAX_STORED_FILE_BYTES)
     if value is None:
         value = session_io.read_private_gzip_json(directory / f"{session_id}.messages.json.gz", MAX_STORED_FILE_BYTES)
-    return value if isinstance(value, list) else None
+    if not isinstance(value, list):
+        return None
+    meta = load_meta(workspace, session_id)
+    if meta is None:
+        return None
+    digest = meta.get("messages_sha256")
+    if digest is not None and hashlib.sha256(_encode_json(value)).hexdigest() != digest:
+        return None
+    return value
 
 
 def load_snapshot(workspace: Path, session_id: str) -> tuple[dict | None, list[dict] | None, bool]:

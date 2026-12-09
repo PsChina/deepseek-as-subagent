@@ -9,7 +9,7 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
-from . import session_gc, session_store, session_lease
+from . import session_gc, session_store
 from .model_selection import ModelChoice
 from .session_runner import (
     ORIGIN,
@@ -110,6 +110,10 @@ def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, 
         return "session is still running; wait for it to finish (or cancel it) before resuming"
     if meta is None:
         return "unknown session id for this workspace"
+    if meta.get("pending_effect"):
+        return "an interrupted side effect requires independent workspace recovery; inspect get_deepseek_recovery and start a new delegation after reconciliation"
+    if meta.get("status") == "running" and not meta.get("checkpoint_version"):
+        return "legacy interrupted session has no durable checkpoint; inspect the workspace before starting a new delegation"
     if meta.get("contract_bound"):
         return "contract-bound sessions cannot be resumed; start a new contract delegation instead"
     cap = meta.get("capability")

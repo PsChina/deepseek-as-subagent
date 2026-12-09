@@ -400,7 +400,6 @@ class DeepSeekJobManager:
         """Commit one terminal state atomically with accepted cancellation."""
         with self._lock:
             job = self._get_locked(job_id)
-            self._release_workspace_lease_locked(lease)
             cancellation_won = job.cancel_event.is_set() or desired_status == "cancelled"
             if cancellation_won:
                 _apply_cancelled_outcome(
@@ -418,9 +417,12 @@ class DeepSeekJobManager:
             job.close_messages()
             if self._active_job_id == job_id:
                 self._active_job_id = None
-            job.finished_event.set()
-        if cancellation_won and desired_status == "completed" and workspace is not None:
-            mark_session_cancelled(workspace, job_id)
+            try:
+                if cancellation_won and desired_status == "completed" and workspace is not None:
+                    mark_session_cancelled(workspace, job_id)
+            finally:
+                self._release_workspace_lease_locked(lease)
+                job.finished_event.set()
 
     def _acquire_workspace_lease_locked(
         self,

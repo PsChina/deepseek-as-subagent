@@ -155,8 +155,15 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp, path)
         replaced = True
+        parent = os.open(path.parent, _POSIX_DIR_FLAGS)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
     finally:
         if not replaced:
             with suppress(OSError):

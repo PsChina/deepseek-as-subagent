@@ -67,6 +67,7 @@ class _AgentState:
     started: float
     deadline: Deadline
     execution_lease_fd: int | None = None
+    recorder: object | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cache_hit_tokens: int = 0
@@ -115,11 +116,14 @@ def run_agent(
         _apply_resume_history(state.messages, history, task)
     if recorder is not None:
         recorder.bind(state.messages)
+        state.recorder = recorder
     try:
+        _checkpoint(state)
         for turn in range(config.max_turns):
             result = _run_turn(state, turn)
             if result is not None:
                 return result
+            _checkpoint(state)
         _raise_max_turns(state)
     except (AgentLoopCancelled, AgentLoopError) as error:
         _raise_with_mutation_records(state, error)
@@ -352,7 +356,14 @@ def _steer_before_tools(state: _AgentState, tool_calls, updates: list[str]) -> N
     _enforce_history_budget(state.messages)
 
 
+def _checkpoint(state: _AgentState, *, pending_effect: dict | None = None) -> None:
+    if state.recorder is not None:
+        state.recorder.checkpoint(pending_effect=pending_effect)
+
+
 def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
+    if tool_call.function.name in {"Write", "Edit", "NotebookEdit", "Bash"}:
+        _checkpoint(state, pending_effect={"id": tool_call.id, "tool": tool_call.function.name})
     remaining = _remaining_seconds(state.deadline)
     state.tool_calls += 1
     result = _execute_one_tool(
@@ -372,6 +383,7 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
         {"role": "tool", "tool_call_id": tool_call.id, "content": result}
     )
     _enforce_history_budget(state.messages)
+    _checkpoint(state)
     _check_cancel(state.controls.cancel)
 
 
