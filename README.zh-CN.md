@@ -414,6 +414,12 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 
 两个卸载器都只移除自己管理的宿主注册，不会删除项目、DeepSeek 配置/API key、日志或账户。
 
+## TODO
+
+- [ ] **Windows 会话持久化：** 复用现有安全文件 I/O，验证仅所有者可访问的 ACL 权限。
+- [ ] **跨进程会话一致性：** 评估 SQLite 共享状态、会话租约与版本校验，防止陈旧续做及误删活跃会话。
+- [ ] **增量检查点与崩溃恢复：** 持久化安全执行检查点，续做前核对事务日志，避免重复执行已完成的副作用操作。
+
 ## License
 
 MIT
