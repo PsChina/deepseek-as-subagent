@@ -65,6 +65,11 @@ def _encode_json(document: object) -> bytes:
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def messages_digest(messages: list[dict]) -> str:
+    """Canonical transcript identity, independent of file compression."""
+    return hashlib.sha256(_encode_json(messages)).hexdigest()
+
+
 def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
     """Copy messages, shortening oversized text so one huge tool output cannot bloat disk."""
     truncated = False
@@ -130,18 +135,27 @@ def _stage_messages(directory: Path, sid: str, meta: dict, messages: list[dict],
         raise ValueError("session transcript exceeds storage limit")
     digest = hashlib.sha256(encoded).hexdigest()
     hot = directory / f"{sid}.messages.json"
-    old = _read_matching_messages(directory, sid, prior) if prior is not None else None
-    if old is not None:
-        previous = _encode_json(old)
-        if hashlib.sha256(previous).hexdigest() != digest:
-            session_io.atomic_write_bytes(directory / f"{sid}.messages.prev.json", previous)
-    # Even if the same history was archived or recovered from the backup,
-    # ensure the current hot file matches before committing its metadata.
     existing = session_io.read_private_bytes(hot, MAX_STORED_FILE_BYTES)
     if existing != encoded:
+        _preserve_committed_messages(directory, sid, prior, existing, digest)
         session_io.atomic_write_bytes(hot, encoded)
     meta["messages_sha256"] = digest
     meta["archived"] = False
+
+
+def _preserve_committed_messages(directory: Path, sid: str, prior: dict | None,
+                                 hot: bytes | None, new_digest: str) -> None:
+    if prior is None or prior.get("messages_sha256") == new_digest:
+        return
+    # The ordinary hot-file path needs no JSON parse or second serialization.
+    if hot is not None and hashlib.sha256(hot).hexdigest() == prior.get("messages_sha256"):
+        previous = hot
+    else:
+        old = _read_matching_messages(directory, sid, prior)
+        if old is None:
+            return
+        previous = _encode_json(old)
+    session_io.atomic_write_bytes(directory / f"{sid}.messages.prev.json", previous)
 
 
 def load_meta(workspace: Path, session_id: str) -> dict | None:

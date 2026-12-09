@@ -94,6 +94,9 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         was_enabled = session_store.enabled()
         self.addCleanup(session_store.enable if was_enabled else session_store.disable)
+        patcher = patch.dict(os.environ, {"DEEPSEEK_SESSIONS": "on"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         session_store.enable()
 
     def _crash(self, phase):

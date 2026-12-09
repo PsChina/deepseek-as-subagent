@@ -1,6 +1,8 @@
 """Cross-platform session I/O, process exclusion, and crash-recovery regression tests."""
 from __future__ import annotations
 
+import gzip
+import json
 import os
 import subprocess
 import sys
@@ -12,7 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from deepseek_mcp import session_gc, session_io, session_lease, session_recovery, session_store, transaction_recovery
-from deepseek_mcp.session_runner import ResumeRequest, _validate_current_resume
+from deepseek_mcp.session_runner import ResumeRequest, SessionRecorder, _validate_current_resume, _finish_success
+from deepseek_mcp.config import Config
+from deepseek_mcp.provider_retry import MutationOutcomeError
 from deepseek_mcp.agent_loop import AgentLoopError
 
 SID = "abcdef123456"
@@ -128,6 +132,51 @@ with session_lease.acquire(Path(sys.argv[1]), sys.argv[2]):
             with self.assertRaises(session_recovery.RecoveryBlocked):
                 session_recovery._evidence(object(), PENDING, False)
             self.assertIn("not machine-verified", session_recovery._evidence(object(), PENDING, True))
+
+    def test_legacy_hot_and_gzip_snapshots_upgrade_without_losing_history(self):
+        for sid, compressed in (("111111111111", False), ("222222222222", True)):
+            with self.subTest(compressed=compressed):
+                meta = {"session_id": sid, "status": "completed", "capability": "coding",
+                        "updated_at": time.time(), "version": 1, "archived": compressed}
+                session_io.atomic_write_bytes(self.scope / f"{sid}.meta.json",
+                                              json.dumps(meta).encode("utf-8"))
+                old = json.dumps(MESSAGES, indent=2).encode("utf-8")
+                suffix = ".messages.json.gz" if compressed else ".messages.json"
+                session_io.atomic_write_bytes(self.scope / f"{sid}{suffix}",
+                                              gzip.compress(old) if compressed else old)
+                self.assertEqual(session_store.load_messages(self.workspace, sid), MESSAGES)
+                newer = MESSAGES + [{"role": "assistant", "content": "updated"}]
+                session_store.save(self.workspace, meta, newer, maintenance=False)
+                self.assertEqual(meta["revision"], 1)
+                self.assertEqual(meta["messages_sha256"], session_store.messages_digest(newer))
+                self.assertEqual(session_store.load_messages(self.workspace, sid), newer)
+
+    def test_duplicate_checkpoint_avoids_disk_writes_but_intent_does_not(self):
+        config = Config("test-only", self.workspace, allowed_tools=[])
+        recorder = SessionRecorder(config, "task", "333333333333", None)
+        recorder.bind(list(MESSAGES))
+        with patch.object(session_store, "save", wraps=session_store.save) as save:
+            recorder.checkpoint()
+            recorder.checkpoint()
+            self.assertEqual(save.call_count, 1)
+            recorder.checkpoint(pending_effect=PENDING)
+            recorder.checkpoint(pending_effect=PENDING)
+            self.assertEqual(save.call_count, 2)
+            recorder.checkpoint()
+            self.assertEqual(save.call_count, 3)
+        self.assertIsNone(recorder.meta_snapshot()["pending_effect"])
+
+    def test_terminal_persistence_failure_preserves_mutation_warning(self):
+        config = Config("test-only", self.workspace, allowed_tools=[])
+        recorder = SessionRecorder(config, "task", "444444444444", None)
+        recorder.bind(list(MESSAGES))
+        result = {"final_message": "done", "mutations": [
+            {"transaction_id": TX, "tool": "Edit", "status": "committed"}]}
+        with patch.object(session_store, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(MutationOutcomeError, "DO NOT RETRY") as cm:
+                _finish_success(recorder, result)
+        self.assertEqual(cm.exception.session_id, recorder.session_id)
+        self.assertEqual(cm.exception.records[0].transaction_id, TX)
 
     def test_same_timestamp_changed_revision_cannot_be_deleted(self):
         old = dict(self.meta)

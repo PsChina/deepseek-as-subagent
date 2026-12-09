@@ -17,6 +17,7 @@ from typing import Any, Literal
 from . import agent_loop, session_gc, session_host_sync, session_io, session_lease, session_store, session_trace
 from .config import Config
 from .provider_retry import AgentBudgetExceeded, MutationOutcomeError, ProviderOutputError
+from .mutation_outcome import mutation_failure_message, records_from_result
 
 logger = logging.getLogger(__name__)
 PREVIEW_CHARS = 4000
@@ -189,6 +190,7 @@ class SessionRecorder:
         self.messages: list[dict] = []
         self._bound = False
         self._resumed = resume is not None
+        self._last_checkpoint: tuple[str, dict | None] | None = None
         self.meta = _initial_meta(config, task, session_id, resume, ORIGIN.get() or SessionOrigin())
 
     @property
@@ -223,11 +225,16 @@ class SessionRecorder:
         """Write a durable boundary before effects and after tool responses."""
         with self._lock:
             stored, truncated = session_store.storable_messages(list(self.messages))
+            fingerprint = (session_store.messages_digest(stored), pending_effect)
+            if self._last_checkpoint == fingerprint:
+                return
             old_pending = self.meta.get("pending_effect")
             self.meta["pending_effect"] = pending_effect
             self.meta["truncated"] = self.meta["truncated"] or truncated
         try:
             self._persist(stored, required=True, maintenance=False)
+            with self._lock:
+                self._last_checkpoint = (fingerprint[0], dict(pending_effect) if pending_effect is not None else None)
         except BaseException:
             # An inconclusive post-effect checkpoint must never clear the intent.
             with self._lock:
@@ -359,7 +366,21 @@ def _run_recorded(recorder: SessionRecorder, task: str, config: Config, history,
         with suppress(AttributeError, TypeError):
             setattr(error, "session_id", recorder.session_id)
         raise
-    recorder.finish(result=result)
+    _finish_success(recorder, result)
     result["session_id"] = recorder.session_id
     result["context_health"] = session_trace.context_health(recorder.meta_snapshot(), recorder.snapshot())["status"]
     return result
+
+
+def _finish_success(recorder: SessionRecorder, result: dict) -> None:
+    """Keep known mutation evidence visible even when terminal persistence fails."""
+    try:
+        recorder.finish(result=result)
+    except agent_loop.AgentLoopError as failure:
+        records = records_from_result(result)
+        error = MutationOutcomeError(mutation_failure_message(records, failure), tuple(records)) if records else failure
+        error.session_id = recorder.session_id
+        error.progress = result
+        if error is failure:
+            raise
+        raise error from None
