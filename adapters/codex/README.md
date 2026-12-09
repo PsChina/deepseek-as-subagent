@@ -50,8 +50,8 @@ Fresh registrations use:
 - `default_tools_approval_mode = "writes"`;
 - `startup_timeout_sec = 20`;
 - `tool_timeout_sec = 18060` (5-hour run plus 60 seconds for safe cleanup);
-- an exact eleven-tool MCP allowlist, including both readonly delegation APIs
-  and durable recovery query/ack.
+- an exact fifteen-tool MCP allowlist, including both readonly delegation APIs,
+  durable recovery query/ack, and session tracing/continuation/deletion tools.
 
 Read-only MCP tools (`ping`, status) carry protocol annotations and do not need
 write approval. Delegation/control/cancellation are conservatively annotated as
@@ -91,7 +91,7 @@ instructions. They tell Codex to:
   judgment, and tiny edits in the host;
 - pass all context explicitly because DeepSeek cannot see the parent chat or
   repository instruction files;
-- query recovery, verify files, and acknowledge exact transaction IDs after mutations;
+- optionally query recovery, verify files, and acknowledge reviewed transaction IDs after mutations;
 - verify delegated changes and tests.
 
 `instructions.md` can be copied into a project `AGENTS.md` when a stronger,
@@ -155,14 +155,27 @@ when several Codex/MCP processes exist. Different workspaces can run
 independently. Background job state is held in the current MCP process only:
 collect its result before closing or restarting the Codex task.
 
+Every run also saves a traceable session under `~/.deepseek-mcp/sessions/`
+(disabled with `DEEPSEEK_SESSIONS=off`), auto-compressed losslessly after 7 days
+(archived host threads remain preserved) and removed automatically only when
+synced against a confirmed deleted host conversation (`deepseek-mcp sync-deleted`),
+explicitly requested via `delete_deepseek_sessions`, or opted in via
+`DEEPSEEK_SESSION_TTL_DAYS` / `DEEPSEEK_SESSION_AUTO_DELETE=on`. Pass
+`conversation_id`/`label` to isolate parallel chats (`CODEX_THREAD_ID` is read
+automatically), use `get_deepseek_session(..., view="trace")` for compact action
+logs, and `resume_deepseek` / `resume_deepseek_readonly` to continue coding or
+readonly sessions with capability pinning.
+
 `Write`, `Edit`, and `NotebookEdit` mutations are journaled before commit;
 trusted-host Bash changes are not journaled and never appear in
 `get_deepseek_recovery`, so inspect the workspace independently after any run
-where Bash executed. After a result reports
-mutations, call `get_deepseek_recovery`, verify each file, then call
-`acknowledge_deepseek_mutations` with the exact reviewed IDs. After cancellation,
-disconnect, or restart, query recovery before retrying. New delegation is blocked
-until pending records are acknowledged; recovery does not need a valid API key.
+where Bash executed. When you want to review mutation records explicitly, call
+`get_deepseek_recovery`, verify each file, and optionally call
+`acknowledge_deepseek_mutations` with reviewed IDs (superseded edits of the same
+files are also cleared). After cancellation, disconnect, or restart, query recovery
+before retrying. New delegation is never blocked by journal records: consistent or
+superseded ones are pruned and diverged (`uncertain`) ones are archived to
+`discarded-mutations.jsonl`, then dropped. Recovery does not need a valid API key.
 
 ## Manual registration
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -12,12 +13,13 @@ from deepseek_mcp.config import Config
 from deepseek_mcp.file_identity import FileIdentity, MISSING_FILE
 from deepseek_mcp.transaction_report import bind_reporter
 from deepseek_mcp.execution_lock import acquire_workspace_lease
-from deepseek_mcp.job_manager import DeepSeekJobManager, JobError
+from deepseek_mcp.job_manager import DeepSeekJobManager
 from deepseek_mcp.transaction_recovery import (
     TransactionRecoveryError,
     acknowledge_with_lease,
     load_recovery_config,
     query_with_lease,
+    require_no_pending,
 )
 from deepseek_mcp.transaction_journal import (
     JournalUpdatePublishedWarning,
@@ -236,22 +238,93 @@ class TransactionRecoveryTests(unittest.TestCase):
             lease.release()
 
     def test_job_manager_rechecks_pending_after_acquiring_workspace_lease(self) -> None:
-        transaction_id = self._record()
+        self._record()
+        (self.workspace / "target.txt").write_text("changed", encoding="utf-8")
         manager = DeepSeekJobManager(lock_directory=self.locks)
 
-        with patch("deepseek_mcp.job_manager.run_agent") as run_agent:
-            with self.assertRaisesRegex(JobError, "get_deepseek_recovery"):
-                manager.run_sync("must be blocked", self.config)
-        run_agent.assert_not_called()
-
-        acknowledge_with_lease(self.config, [transaction_id], self.locks)
         with patch(
             "deepseek_mcp.job_manager.run_agent", return_value=_result()
         ) as run_agent:
-            result = manager.run_sync("now safe", self.config)
+            result = manager.run_sync("diverged file must not block", self.config)
 
         self.assertEqual(result["final_message"], "done")
         run_agent.assert_called_once()
+        self.assertEqual(query_with_lease(self.config, self.locks), [])
+
+    def test_committed_record_never_blocks_delegation_and_is_pruned(self) -> None:
+        self._record()
+        manager = DeepSeekJobManager(lock_directory=self.locks)
+
+        with patch("deepseek_mcp.job_manager.run_agent", return_value=_result()):
+            result = manager.run_sync("no manual acknowledgement needed", self.config)
+
+        self.assertEqual(result["final_message"], "done")
+        self.assertEqual(query_with_lease(self.config, self.locks), [])
+
+    def _chain(self, contents: list[str]) -> list[str]:
+        """Record consecutive edits of one file, each starting from the previous."""
+        target = self.workspace / "target.txt"
+        ids = []
+        previous = None
+        for index, text in enumerate(contents):
+            if previous is None:
+                baseline = MISSING_FILE
+            else:
+                baseline = FileIdentity.from_stat(
+                    target.stat(), hashlib.sha256(previous.encode()).digest()
+                )
+            target.write_text(text, encoding="utf-8")
+            transaction_id = f"{index + 1:032x}"
+            journal.record_intent(
+                self.config, transaction_id, "Edit", {"path": "target.txt"},
+                hashlib.sha256(text.encode()).digest(), baseline,
+            )
+            ids.append(transaction_id)
+            previous = text
+        return ids
+
+    def test_superseded_edits_do_not_block_and_cascade_on_acknowledge(self) -> None:
+        first, second, third = self._chain(["one", "two", "three"])
+        statuses = {
+            item["transaction_id"]: item["status"]
+            for item in query_with_lease(self.config, self.locks)
+        }
+        self.assertEqual(
+            statuses, {first: "superseded", second: "superseded", third: "committed"}
+        )
+
+        removed, remaining = acknowledge_with_lease(self.config, [third], self.locks)
+
+        self.assertEqual(sorted(removed), sorted([first, second, third]))
+        self.assertEqual(remaining, [])
+
+    def test_diverged_chain_tail_is_archived_then_dropped_without_blocking(self) -> None:
+        first, second = self._chain(["one", "two"])
+        (self.workspace / "target.txt").write_text("external", encoding="utf-8")
+        with self.assertRaises(TransactionRecoveryError):
+            acknowledge_with_lease(self.config, [second], self.locks)
+        manager = DeepSeekJobManager(lock_directory=self.locks)
+
+        with patch(
+            "deepseek_mcp.job_manager.run_agent", return_value=_result()
+        ) as run_agent:
+            manager.run_sync("tail diverged", self.config)
+
+        run_agent.assert_called_once()
+        self.assertEqual(query_with_lease(self.config, self.locks), [])
+        archive = self.root / "discarded-mutations.jsonl"
+        archived = [json.loads(line)["transaction_id"] for line in archive.read_text().splitlines()]
+        self.assertEqual(archived, [second])
+
+    def test_edit_cycle_is_not_treated_as_superseded(self) -> None:
+        first, second, third = self._chain(["one", "two", "one"])
+        (self.workspace / "target.txt").write_text("external", encoding="utf-8")
+
+        statuses = {
+            item["status"] for item in query_with_lease(self.config, self.locks)
+        }
+
+        self.assertEqual(statuses, {"uncertain"})
 
     def test_tool_child_persists_intent_before_publishing_commit_event(self) -> None:
         calls: list[str] = []
@@ -317,6 +390,62 @@ class TransactionRecoveryTests(unittest.TestCase):
         publish.assert_called_once_with(
             "post-commit recovery warning could not be persisted"
         )
+
+    def _branch(self, specs: list[tuple[str, str | None, str]]) -> None:
+        target = self.workspace / "target.txt"
+        for tx_id, prev_text, next_text in specs:
+            if prev_text is None:
+                baseline = MISSING_FILE
+            else:
+                target.write_text(prev_text, encoding="utf-8")
+                baseline = FileIdentity.from_stat(
+                    target.stat(), hashlib.sha256(prev_text.encode()).digest()
+                )
+            target.write_text(next_text, encoding="utf-8")
+            journal.record_intent(
+                self.config, tx_id, "Edit", {"path": "target.txt"},
+                hashlib.sha256(next_text.encode()).digest(), baseline,
+            )
+
+    def test_superseded_fork_and_cycle_is_deterministic_across_uuid_orders(self) -> None:
+        for order, (tx1, tx2, tx3, tx4) in enumerate((
+            ("1" * 32, "2" * 32, "3" * 32, "4" * 32),
+            ("1" * 32, "4" * 32, "3" * 32, "2" * 32),
+        )):
+            sub_ws = self.root / f"ws_order_{order}"
+            sub_ws.mkdir()
+            cfg = Config("", sub_ws, allowed_tools=[])
+            target = sub_ws / "target.txt"
+            for tx_id, prev_text, next_text in (
+                (tx1, None, "A"), (tx2, "A", "B"), (tx3, "B", "A"), (tx4, "A", "C"),
+            ):
+                baseline = MISSING_FILE if prev_text is None else FileIdentity.from_stat(
+                    (target.write_text(prev_text, encoding="utf-8") and target.stat()) or target.stat(),
+                    hashlib.sha256(prev_text.encode()).digest(),
+                )
+                target.write_text(next_text, encoding="utf-8")
+                journal.record_intent(
+                    cfg, tx_id, "Edit", {"path": "target.txt"},
+                    hashlib.sha256(next_text.encode()).digest(), baseline,
+                )
+            target.write_text("external", encoding="utf-8")
+            statuses = {item["transaction_id"]: item["status"] for item in query_with_lease(cfg, self.locks)}
+            self.assertEqual(statuses, {tx1: "superseded", tx2: "superseded", tx3: "superseded", tx4: "uncertain"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX no-follow archive test")
+    def test_archive_failure_preserves_uncertain_journal_record(self) -> None:
+        tx_id = self._record()
+        (self.workspace / "target.txt").write_text("external", encoding="utf-8")
+        decoy = self.root / "decoy.jsonl"
+        decoy.write_text("decoy", encoding="utf-8")
+        (self.root / "discarded-mutations.jsonl").symlink_to(decoy)
+
+        with self.assertRaisesRegex(TransactionRecoveryError, "failed to archive"):
+            require_no_pending(self.config)
+
+        pending = query_with_lease(self.config, self.locks)
+        self.assertEqual([item["transaction_id"] for item in pending], [tx_id])
+        self.assertEqual(decoy.read_text(encoding="utf-8"), "decoy")
 
 
 if __name__ == "__main__":

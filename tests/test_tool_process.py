@@ -23,7 +23,7 @@ from deepseek_mcp.provider_retry import (
     AgentLoopError,
     MutationOutcomeError,
 )
-from deepseek_mcp.job_manager import DeepSeekJobManager, JobError
+from deepseek_mcp.job_manager import DeepSeekJobManager
 from deepseek_mcp.resource_budget import MutationBudget
 from deepseek_mcp.tool_cleanup import cleanup_tool_artifacts
 from deepseek_mcp.tool_process import (
@@ -31,7 +31,6 @@ from deepseek_mcp.tool_process import (
 )
 from deepseek_mcp.transaction_recovery import (
     TransactionRecoveryError,
-    acknowledge_with_lease,
     query_with_lease,
 )
 
@@ -799,17 +798,6 @@ class ToolProcessTests(unittest.TestCase):
                 )
 
                 manager = DeepSeekJobManager(lock_directory=lock_directory)
-                with patch("deepseek_mcp.job_manager.run_agent") as run_agent:
-                    with self.assertRaisesRegex(JobError, "unacknowledged"):
-                        manager.run_sync("must remain blocked", config)
-                run_agent.assert_not_called()
-
-                transaction_id = str(pending[0]["transaction_id"])
-                removed, remaining = acknowledge_with_lease(
-                    config, [transaction_id], lock_directory
-                )
-                self.assertEqual(removed, [transaction_id])
-                self.assertEqual(remaining, [])
                 completed = {
                     "final_message": "safe",
                     "turns_used": 1,
@@ -818,11 +806,14 @@ class ToolProcessTests(unittest.TestCase):
                     "duration_seconds": 0.01,
                     "mutations": [],
                 }
+                # The crashed write is verified committed, so delegation is not
+                # blocked and the verified record is pruned without a manual ack.
                 with patch(
                     "deepseek_mcp.job_manager.run_agent", return_value=completed
                 ):
-                    result = manager.run_sync("allowed after ack", config)
+                    result = manager.run_sync("allowed without ack", config)
                 self.assertEqual(result["final_message"], "safe")
+                self.assertEqual(query_with_lease(config, lock_directory), [])
 
             if _process_exists(child_pid):
                 os.kill(child_pid, signal.SIGKILL)

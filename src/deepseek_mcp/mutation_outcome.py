@@ -62,9 +62,10 @@ class MutationAccumulator:
             return None
         identifiers = ", ".join(record.transaction_id for record in self.records)
         return (
-            "[deepseek-mcp recovery required] Workspace mutations were journaled "
-            f"({identifiers}). Call get_deepseek_recovery, verify every reported "
-            "file, then call acknowledge_deepseek_mutations before delegating again."
+            "[deepseek-mcp mutation review] Workspace mutations were journaled "
+            f"({identifiers}). Review them with get_deepseek_recovery; records whose "
+            "file state is consistent are pruned automatically on the next delegation, "
+            "so acknowledge_deepseek_mutations is optional."
         )
 
 

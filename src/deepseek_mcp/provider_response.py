@@ -25,6 +25,7 @@ class ProviderContentFiltered(ProviderResponseError):
 class ProviderUsage:
     prompt_tokens: int
     completion_tokens: int
+    cache_hit_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,19 @@ class ProviderResponse:
         return _without_none(value) if exclude_none else value
 
 
+def _cache_hit_tokens(value: dict, prompt: int) -> int:
+    raw = value.get("prompt_cache_hit_tokens")
+    if raw is None and isinstance(value.get("prompt_tokens_details"), dict):
+        raw = value["prompt_tokens_details"].get("cached_tokens")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return min(raw, prompt)
+
+
+def _valid_counter(value: object, *, minimum: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= minimum
+
+
 def _usage(value: object) -> ProviderUsage | None:
     if value is None:
         return None
@@ -93,16 +107,9 @@ def _usage(value: object) -> ProviderUsage | None:
         return None
     prompt = value["prompt_tokens"]
     completion = value["completion_tokens"]
-    if (
-        isinstance(prompt, bool)
-        or not isinstance(prompt, int)
-        or prompt <= 0
-        or isinstance(completion, bool)
-        or not isinstance(completion, int)
-        or completion < 0
-    ):
+    if not _valid_counter(prompt, minimum=1) or not _valid_counter(completion, minimum=0):
         raise ProviderResponseError("provider usage counters are invalid")
-    return ProviderUsage(prompt, completion)
+    return ProviderUsage(prompt, completion, _cache_hit_tokens(value, prompt))
 
 
 def _finish_reason(value: object, message: ProviderMessage) -> str:

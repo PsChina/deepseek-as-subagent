@@ -676,7 +676,7 @@ class RetryPolicyTests(unittest.TestCase):
                 result = run_agent("test", config)
 
         message = result["final_message"]
-        self.assertTrue(message.startswith("[deepseek-mcp recovery required]"))
+        self.assertTrue(message.startswith("[deepseek-mcp mutation review]"))
         self.assertIn("get_deepseek_recovery", message)
         self.assertIn("acknowledge_deepseek_mutations", message)
         self.assertIn("e" * 32, message)

@@ -11,16 +11,13 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agent_loop import (
-    AgentLoopCancelled,
-    AgentLoopError,
-    CancellationSignal,
-    run_agent,
-)
+from .agent_loop import AgentLoopCancelled, AgentLoopError, CancellationSignal
+from .session_runner import mark_session_cancelled, run_agent
 from .config import Config
 from .mutation_outcome import mutation_failure_message, records_from_result
 from .handoff import build_handoff
@@ -159,6 +156,7 @@ def _run_background_agent(
             control_finalize=lambda: job.drain_messages(finalize_if_empty=True),
             cancel_signal=job.cancel_event,
             execution_lease_fd=lease.fileno(),
+            session_id=job.job_id,
         )
     except MutationOutcomeError as error:
         status = "cancelled" if isinstance(error, AgentLoopCancelled) else "failed"
@@ -226,9 +224,7 @@ class DeepSeekJobManager:
         cancel_signal: CancellationSignal | None = None,
     ) -> dict[str, Any]:
         """Run synchronous delegation while sharing the execution slot/lease."""
-        _bounded_text_bytes(
-            "task", task, MAX_COMBINED_TASK_BYTES, allow_empty=False
-        )
+        _bounded_text_bytes("task", task, MAX_COMBINED_TASK_BYTES, allow_empty=False)
         with self._lock:
             self._ensure_slot_available_locked()
             lease = self._acquire_ready_workspace_lease_locked(config)
@@ -265,8 +261,8 @@ class DeepSeekJobManager:
 
             try:
                 worker = threading.Thread(
-                    target=self._run_job,
-                    args=(job_id, config, lease),
+                    target=copy_context().run,
+                    args=(self._run_job, job_id, config, lease),
                     name=f"deepseek-job-{job_id}",
                     daemon=True,
                 )
@@ -391,25 +387,15 @@ class DeepSeekJobManager:
 
         outcome = _run_background_agent(full_task, config, job, lease)
         self._finish_job(
-            job_id,
-            desired_status=outcome.status,
-            result=outcome.result,
-            error=outcome.error,
-            lease=lease,
-            preserve_mutation_error=outcome.preserve_mutation_error,
-            progress=outcome.progress,
+            job_id, desired_status=outcome.status, result=outcome.result, error=outcome.error,
+            lease=lease, preserve_mutation_error=outcome.preserve_mutation_error,
+            progress=outcome.progress, workspace=config.workspace,
         )
 
     def _finish_job(
-        self,
-        job_id: str,
-        *,
-        desired_status: str,
-        result: dict[str, Any] | None,
-        error: str | None,
-        lease: WorkspaceExecutionLease,
-        preserve_mutation_error: bool = False,
-        progress: dict[str, Any] | None = None,
+        self, job_id: str, *, desired_status: str, result: dict[str, Any] | None,
+        error: str | None, lease: WorkspaceExecutionLease, preserve_mutation_error: bool = False,
+        progress: dict[str, Any] | None = None, workspace: Path | None = None,
     ) -> None:
         """Commit one terminal state atomically with accepted cancellation."""
         with self._lock:
@@ -433,6 +419,8 @@ class DeepSeekJobManager:
             if self._active_job_id == job_id:
                 self._active_job_id = None
             job.finished_event.set()
+        if cancellation_won and desired_status == "completed" and workspace is not None:
+            mark_session_cancelled(workspace, job_id)
 
     def _acquire_workspace_lease_locked(
         self,

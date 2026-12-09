@@ -11,8 +11,14 @@ from deepseek_mcp import windows_file_io
 
 MAX_HELPER_BYTES = 1024 * 1024
 PUBLISHED_DIGESTS = {
-    "skill": "5fee1ad4ee0607694d2955772215de641f13366bb17b5c6348ed0e87eaecee65",
-    "command": "de0a8464a5fc1a7ac666606b7ae46fe4334387195034667ca5e45246eabf5562",
+    "skill": frozenset({
+        "5fee1ad4ee0607694d2955772215de641f13366bb17b5c6348ed0e87eaecee65",
+        "ab953681406b4f4b41ec994874fb0ddc661ed6a67b48b18f57823e959756a53c",
+    }),
+    "command": frozenset({
+        "de0a8464a5fc1a7ac666606b7ae46fe4334387195034667ca5e45246eabf5562",
+        "4804583d50ccb178f0902ee28200afe3254e51036cc7c712169289e71818e87f",
+    }),
 }
 
 
@@ -142,5 +148,5 @@ def verify_published(label: str, destination: Path) -> None:
     if expected is None:
         raise AssetGuardError("helper label is invalid")
     actual = hashlib.sha256(_payload(label, destination)).hexdigest()
-    if actual != expected:
+    if actual not in expected:
         raise AssetGuardError("helper asset digest is not installer-owned")

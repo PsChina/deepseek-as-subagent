@@ -1,0 +1,211 @@
+"""Private on-disk transcripts of DeepSeek delegations.
+
+Each session is stored under ``~/.deepseek-mcp/sessions/<workspace-scope>/``:
+``<id>.meta.json`` and ``<id>.messages.json`` (or compressed ``.messages.json.gz``).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from contextlib import suppress
+from pathlib import Path
+
+from . import session_gc, session_io
+
+SESSIONS_DIRECTORY: Path | None = None  # tests override; default is under HOME
+MAX_SESSIONS_PER_WORKSPACE = session_gc.MAX_SESSIONS_PER_WORKSPACE
+MAX_STORED_CONTENT_CHARS = 32_000
+MAX_STORED_FILE_BYTES = session_io.MAX_MESSAGES_BYTES
+_ALLOWED_RESUME_ROLES = frozenset({"user", "assistant", "tool"})
+_ID = re.compile(r"[0-9a-f]{12,32}")
+_enabled = False
+
+
+def enable() -> None:
+    """Turn recording on for this process (never on Windows: no private-path proof)."""
+    global _enabled
+    _enabled = os.name != "nt" and os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
+
+
+def disable() -> None:
+    global _enabled
+    _enabled = False
+
+
+def enabled() -> bool:
+    return _enabled
+
+
+def valid_id(value: object) -> bool:
+    return isinstance(value, str) and _ID.fullmatch(value) is not None
+
+
+def sessions_root() -> Path:
+    return SESSIONS_DIRECTORY or (Path.home() / ".deepseek-mcp" / "sessions")
+
+
+def scope_directory(workspace: Path, *, create: bool = True) -> Path | None:
+    root_dir = session_io.ensure_private_dir(sessions_root(), create=create)
+    if root_dir is None:
+        return None
+    digest = hashlib_sha256_prefix(workspace)
+    return session_io.ensure_private_dir(root_dir / digest, create=create)
+
+
+def hashlib_sha256_prefix(workspace: Path) -> str:
+    import hashlib
+    return hashlib.sha256(str(Path(workspace).resolve()).encode()).hexdigest()[:24]
+
+
+def _encode_json(document: object) -> bytes:
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
+    """Copy messages, shortening oversized text so one huge tool output cannot bloat disk."""
+    truncated = False
+    stored = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str) and len(content) > MAX_STORED_CONTENT_CHARS:
+            omitted = len(content) - MAX_STORED_CONTENT_CHARS
+            message = {**message, "content": content[:MAX_STORED_CONTENT_CHARS]
+                       + f"\n[deepseek-mcp: {omitted} characters omitted from stored transcript]"}
+            truncated = True
+        stored.append(message)
+    return stored, truncated
+
+
+def save(
+    workspace: Path, meta: dict, messages: list[dict] | None = None,
+    *, active_ids: set[str] | None = None,
+) -> None:
+    """Persist metadata, and the conversation when given. Raises OSError/ValueError on failure."""
+    session_id = meta.get("session_id")
+    if not valid_id(session_id):
+        raise ValueError("meta.session_id must be a valid session id")
+    directory = scope_directory(workspace, create=True)
+    if directory is None:
+        raise OSError("private session storage is unavailable")
+    live = set(active_ids or set()) | {session_id}
+    auto_del = session_gc.auto_delete_enabled()
+    with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
+        if messages is not None:
+            session_io.atomic_write_bytes(directory / f"{session_id}.messages.json", _encode_json(messages))
+            with suppress(OSError):
+                (directory / f"{session_id}.messages.json.gz").unlink()
+            meta["archived"] = False
+        session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(meta))
+        session_gc.enforce_workspace_limits(
+            directory, live, max_sessions=MAX_SESSIONS_PER_WORKSPACE, allow_delete=auto_del, _locked=True,
+        )
+    session_gc.run_global_gc(sessions_root(), None, live, force=False, allow_delete=auto_del)
+
+
+def load_meta(workspace: Path, session_id: str) -> dict | None:
+    if not valid_id(session_id):
+        return None
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return None
+    value = session_io.read_private_json(directory / f"{session_id}.meta.json", session_io.MAX_META_BYTES)
+    if not isinstance(value, dict) or value.get("session_id") != session_id:
+        return None
+    return value
+
+
+def load_messages(workspace: Path, session_id: str) -> list[dict] | None:
+    if not valid_id(session_id):
+        return None
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return None
+    value = session_io.read_private_json(directory / f"{session_id}.messages.json", MAX_STORED_FILE_BYTES)
+    if value is None:
+        value = session_io.read_private_gzip_json(directory / f"{session_id}.messages.json.gz", MAX_STORED_FILE_BYTES)
+    return value if isinstance(value, list) else None
+
+
+def _read_valid_meta_entry(path: Path) -> tuple[float, dict] | None:
+    stem = path.name[: -len(".meta.json")]
+    if not valid_id(stem):
+        return None
+    value = session_io.read_private_json(path, session_io.MAX_META_BYTES)
+    if not isinstance(value, dict) or value.get("session_id") != stem:
+        return None
+    try:
+        ts = float(value.get("updated_at")) if value.get("updated_at") else path.stat().st_mtime
+        return ts, value
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def list_meta(workspace: Path, limit: int) -> list[dict]:
+    """Newest sessions first (by updated_at, falling back to mtime), metadata only."""
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return []
+    items = [entry for path in directory.glob("*.meta.json") if (entry := _read_valid_meta_entry(path)) is not None]
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    selected = items if limit <= 0 else items[:limit]
+    return [value for _ts, value in selected]
+
+
+def workspace_storage_stats(workspace: Path) -> dict[str, object]:
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return {"bytes": 0, "archived_count": 0, "soft_limit_bytes": session_gc.MAX_WORKSPACE_BYTES, "over_soft_limit": False}
+    total_bytes = 0
+    archived = 0
+    for path in directory.iterdir():
+        if session_io.is_owned_regular(path):
+            with suppress(OSError):
+                total_bytes += path.stat().st_size
+                if path.name.endswith(".messages.json.gz"):
+                    archived += 1
+    return {
+        "bytes": total_bytes, "archived_count": archived,
+        "soft_limit_bytes": session_gc.MAX_WORKSPACE_BYTES,
+        "over_soft_limit": total_bytes > session_gc.MAX_WORKSPACE_BYTES,
+    }
+
+
+def _collect_trailing_tool_ids(cleaned: list[dict]) -> tuple[int, set[str]]:
+    idx = len(cleaned) - 1
+    answered: set[str] = set()
+    while idx >= 0 and cleaned[idx].get("role") == "tool":
+        call_id = cleaned[idx].get("tool_call_id")
+        if isinstance(call_id, str):
+            answered.add(call_id)
+        idx -= 1
+    return idx, answered
+
+
+def _close_dangling_tool_calls(cleaned: list[dict]) -> list[dict]:
+    idx, answered = _collect_trailing_tool_ids(cleaned)
+    if idx < 0 or cleaned[idx].get("role") != "assistant":
+        return cleaned
+    calls = cleaned[idx].get("tool_calls")
+    if not isinstance(calls, list):
+        return cleaned
+    for call in calls:
+        call_id = call.get("id") if isinstance(call, dict) else None
+        if isinstance(call_id, str) and call_id not in answered:
+            cleaned.append({
+                "role": "tool", "tool_call_id": call_id,
+                "content": "ERROR: previous run stopped before this tool call finished",
+            })
+    return cleaned
+
+
+def sanitize_history_for_resume(messages: list[dict]) -> list[dict]:
+    """Validate stored messages, reject injected trailing roles, and close dangling tools."""
+    if not messages or not all(isinstance(item, dict) for item in messages):
+        return []
+    first = messages[0]
+    if first.get("role") != "system" or not isinstance(first.get("content"), str):
+        return []
+    if any(msg.get("role") not in _ALLOWED_RESUME_ROLES for msg in messages[1:]):
+        return []
+    return _close_dangling_tool_calls(list(messages))

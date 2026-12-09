@@ -107,15 +107,16 @@ Codex 和其它 MCP 客户端见下方安装说明。
 - **Bash 执行**：通过 tool-child 边界运行有界且隔离凭证的 `trusted_host`
 - **工作区路径边界**：文件工具拒绝指向工作区外的符号链接
 - **跨进程执行租约**：多个 MCP server 也不能同时对同一工作区执行 DeepSeek
-- **Write / Edit / NotebookEdit 的崩溃安全 mutation journal**：恢复查询、文件核验、精确确认完成前禁止再次委派；`trusted_host` Bash 的改动不进入 journal
+- **Write / Edit / NotebookEdit 的崩溃安全 mutation journal**：每次委派前自动清理一致或被后续编辑覆盖的记录，分歧记录（`uncertain`）先归档到 `discarded-mutations.jsonl` 再清理，不阻塞连续委派；`trusted_host` Bash 的改动不进入 journal
+- **可追溯与可续做的子代理会话**：支持 `conversation_id` / `label` 对话隔离、纯只读 `list_deepseek_sessions`、`view="trace"` 轻量轨迹、能力固化的 `resume_deepseek` / `resume_deepseek_readonly` 续做、7 天无损 gzip 压缩归档、宿主删对话精准同步与 `delete_deepseek_sessions` 显式清理（可用 `DEEPSEEK_SESSIONS=off` 关闭录制）
 - **显式网络重试策略**：关闭 OpenAI SDK 内层重试，避免代理/TLS timeout 环境下出现重试叠加
 - Claude Code 的 skill 与 `/ds` 命令；临时禁用请运行 `DEEPSEEK_MODE=off claude`
 
 ## 兼容性
 
 四个委派入口新增一个可选参数 `model="flash" | "pro"`。旧调用不传该参数时仍然合法，
-并默认选择 Flash 档。后台任务和恢复工具仍然是增量能力。会写文件的老宿主必须接入
-“恢复查询 → 文件核验 → 精确确认”流程，才能继续下一次委派；只读用法无需调整。
+并默认选择 Flash 档。后台任务、会话追溯/续做与恢复工具均为增量能力；mutation
+journal 改为委派前自动清理并归档分歧记录，不再阻断连续委派。
 健康检查和错误文本包含更明确的诊断信息，不承诺逐字节不变。Provider 使用
 OpenAI-compatible Chat Completions API，也包括 DeepSeek 的
 [兼容端点](https://api-docs.deepseek.com/api/create-chat-completion/)。
@@ -204,13 +205,34 @@ steering 会在模型 / 工具操作之间的安全点生效。cancel 会立即�
 
 每个规范化工作区同一时间只允许一个 DeepSeek execution，包括由不同 MCP server 进程启动的执行。这个租约只协调 DeepSeek MCP execution，无法阻止主 Agent、IDE、用户或其它本地进程修改工作区。coding 后台 job 运行期间，主 Agent 应优先通过 steering、status 或 cancel 控制该 job，不要同时独立修改同一工作区；等 job 进入终态后再恢复主 Agent 侧写入。后台 job ID 与结果只在当前 MCP session 内有效，关闭宿主前应先取回结果。
 
-### 3. mutation 恢复
+### 3. 会话追溯与续做
+
+每次委派（包括失败与取消）都会以 owner-only 权限将元信息与对话历史持久化到
+`~/.deepseek-mcp/sessions/`（设置 `DEEPSEEK_SESSIONS=off` 可关闭）。响应末尾会附带
+`[deepseek-mcp session] <session_id>`，后台任务复用 `job_id`：
+
+```text
+list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)
+get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)
+resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)
+```
+
+- **对话归属与能力隔离**：主 Agent 传入 `conversation_id` 与可选 `label`（如子仓库名；Codex/Claude 等已绑定会话环境变量时自动读取）；`list_deepseek_sessions` 为纯只读且默认只列出本对话，`get_deepseek_session` / `resume_deepseek*` / `delete_deepseek_sessions` 默认拒绝跨对话访问（显式接力传 `allow_cross_conversation=True`），且 `resume_deepseek` 与 `resume_deepseek_readonly` 严格固化 coding 与 readonly 能力边界。
+- **轻量追溯与上下文健康**：优先使用 `get_deepseek_session(..., view="trace")` 获取精简动作流、`files_read`/`files_modified` 与 `context_health`（运行中同样实时可读）。
+- **默认无损压缩、宿主同步删对话才删**：7 天后自动无损 gzip 压缩为 `.messages.json.gz`（仍可无缝追溯和续做），**不按时间或条数静默删除**，**归档（Archive）主对话也不会删除子会话**；通过 `deepseek-mcp sync-deleted`（在 MCP 启动后台 GC 及 Antigravity / Claude Code `SessionStart` hook 时自动触发）精确同步 **已确认在 Antigravity / Codex / Claude Code 中彻底删除的主对话**（不确定归属或探活失败绝不误删），也可手动调用 `delete_deepseek_sessions`（支持 `dry_run=True` 预览）清理。如需开启自动过期/淘汰，可配置 `DEEPSEEK_SESSION_TTL_DAYS` / `DEEPSEEK_SESSION_AUTO_DELETE=on` 及 `DEEPSEEK_SESSION_MAX_MB`；同时自动清理陈旧空 `transactions/*/` 目录并在 2MB 时用跨进程文件锁轮转 `discarded-mutations.jsonl`。
+
+### 4. mutation 恢复
 
 通过 `Write`、`Edit`、`NotebookEdit` 提交的 mutation 会在 commit 前写入持久
 journal。`trusted_host` Bash 不经过这套事务 journal，它可以直接修改、重命名、
 删除或生成工作区文件，这些变化不会出现在 `get_deepseek_recovery` 中。如果 coding
 任务中 Bash 可能已经执行后发生取消、断连或异常中断，应先独立检查工作区状态再继续
-或重试。结果报告 journal mutation，或发生取消、断连、MCP 重启后，先执行：
+或重试。委派本身不会被 journal 记录阻断：每次新委派前会自动清理一致（`committed`、
+`not_committed`）及已被同一文件后续编辑覆盖（`superseded`）的记录；若文件在运行后被
+其它进程修改导致状态分歧（`uncertain`），相关记录会先追加归档到
+`~/.deepseek-mcp/discarded-mutations.jsonl` 再清除。需要显式核验时仍可调用：
 
 ```text
 get_deepseek_recovery()
@@ -218,7 +240,7 @@ get_deepseek_recovery()
 acknowledge_deepseek_mutations(transaction_ids)
 ```
 
-精确确认这些 transaction ID 前，新委派会 fail closed。恢复操作不依赖有效的
+手动确认接口仍然只接受状态一致的记录，拒绝 `uncertain` 记录。恢复操作不依赖有效的
 DeepSeek API key，也不会删除或回滚工作区文件。
 
 ### Claude Code 辅助入口

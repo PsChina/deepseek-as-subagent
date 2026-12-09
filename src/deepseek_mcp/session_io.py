@@ -1,0 +1,187 @@
+"""Fail-closed private file I/O, bounded reads, and POSIX advisory locks."""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import stat
+import uuid
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from pathlib import Path
+
+MAX_META_BYTES = 1024 * 1024
+MAX_MESSAGES_BYTES = 32 * 1024 * 1024
+_POSIX_RO_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+_POSIX_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def is_owned_dir(path: Path, *, require_private: bool = False) -> bool:
+    """True when `path` is a non-symlink directory owned by the current user."""
+    if os.name == "nt":
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return False
+    return not require_private or not (stat.S_IMODE(info.st_mode) & 0o077)
+
+
+def is_owned_regular(path: Path) -> bool:
+    """True when `path` is a non-symlink regular file owned by the current user."""
+    if os.name == "nt":
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+
+
+def _verify_dir_fd(path: Path, *, tighten: bool) -> bool:
+    descriptor = os.open(path, _POSIX_DIR_FLAGS)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            if not tighten:
+                return False
+            os.fchmod(descriptor, 0o700)
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_private_dirs(resolved_target: Path) -> None:
+    base_root = Path.home() / ".deepseek-mcp"
+    if resolved_target != base_root and base_root in resolved_target.parents:
+        base_root.mkdir(mode=0o700, exist_ok=True)
+        if not _verify_dir_fd(base_root, tighten=True):
+            raise OSError("session base directory is unsafe")
+    resolved_target.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def ensure_private_dir(path: Path, *, create: bool = True) -> Path | None:
+    """Ensure `path` (and ~/.deepseek-mcp when parented there) is an owned 0o700 dir."""
+    if os.name == "nt":
+        return None
+    resolved_target = path.expanduser()
+    if create:
+        _prepare_private_dirs(resolved_target)
+    try:
+        if not _verify_dir_fd(resolved_target, tighten=create):
+            if create:
+                raise OSError("session directory is unsafe")
+            return None
+        return resolved_target
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise
+    except NotADirectoryError as error:
+        raise OSError("session directory is not a plain directory") from error
+
+
+def _is_safe_regular_stat(info: os.stat_result, max_bytes: int | None) -> bool:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        return False
+    return max_bytes is None or info.st_size <= max_bytes
+
+
+def _open_private_regular(path: Path, max_bytes: int | None = None) -> int | None:
+    if os.name == "nt":
+        return None
+    try:
+        descriptor = os.open(path, _POSIX_RO_FLAGS)
+    except OSError:
+        return None
+    try:
+        if _is_safe_regular_stat(os.fstat(descriptor), max_bytes):
+            return descriptor
+    except OSError:
+        pass
+    os.close(descriptor)
+    return None
+
+
+def read_private_bytes(path: Path, max_bytes: int) -> bytes | None:
+    """Safely read up to `max_bytes` from an owned non-symlink regular file."""
+    descriptor = _open_private_regular(path, max_bytes=max_bytes)
+    if descriptor is None:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            data = handle.read(max_bytes + 1)
+        return None if len(data) > max_bytes else data
+    except OSError:
+        return None
+
+
+def read_private_json(path: Path, max_bytes: int = MAX_META_BYTES) -> object | None:
+    raw = read_private_bytes(path, max_bytes)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def read_private_gzip_json(path: Path, max_bytes: int = MAX_MESSAGES_BYTES) -> object | None:
+    descriptor = _open_private_regular(path, max_bytes=max_bytes)
+    if descriptor is None:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as raw_handle:
+            with gzip.GzipFile(fileobj=raw_handle, mode="rb") as gz_handle:
+                raw = gz_handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, zlib.error):
+        return None
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write a private 0o600 file via O_EXCL + O_NOFOLLOW + os.replace."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(temp, flags, 0o600)
+    replaced = False
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        os.replace(temp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            with suppress(OSError):
+                temp.unlink()
+
+
+@contextmanager
+def advisory_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process exclusive POSIX flock on an owned non-symlink lock file."""
+    if os.name == "nt":
+        raise OSError("POSIX advisory lock is unavailable on Windows")
+    import fcntl
+
+    if ensure_private_dir(lock_path.parent, create=True) is None:
+        raise OSError("lock directory is unsafe")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise OSError("lock file is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)

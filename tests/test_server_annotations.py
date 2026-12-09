@@ -13,7 +13,6 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -661,6 +660,11 @@ server._record_usage(1, {
             "get_deepseek_result": (False, False, True, False),
             "get_deepseek_recovery": (False, False, True, False),
             "acknowledge_deepseek_mutations": (False, True, True, False),
+            "list_deepseek_sessions": (True, False, True, False),
+            "get_deepseek_session": (True, False, True, False),
+            "resume_deepseek": (False, True, False, True),
+            "resume_deepseek_readonly": (True, False, False, True),
+            "delete_deepseek_sessions": (False, True, True, False),
             "delegate_to_deepseek_with_contract": (False, True, False, True),
             "delegate_to_deepseek_readonly_with_contract": (True, False, False, True),
             "start_deepseek_with_contract": (False, True, False, True),
@@ -724,6 +728,16 @@ server._record_usage(1, {
                             "type": "string",
                         },
                         "model": model,
+                        "conversation_id": {
+                            "default": "",
+                            "title": "Conversation Id",
+                            "type": "string",
+                        },
+                        "label": {
+                            "default": "",
+                            "title": "Label",
+                            "type": "string",
+                        },
                     },
                     "required": ["task"],
                     "title": f"{name}Arguments",

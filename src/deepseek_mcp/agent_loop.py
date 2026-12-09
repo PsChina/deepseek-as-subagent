@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .agent_prompt import SYSTEM_PROMPT_TEMPLATE
 from .bash_outcome import BashOutcome, record_bash_result
 from .config import Config
 from .hard_deadline import Deadline, HardDeadline
@@ -49,27 +50,6 @@ MAX_TOTAL_TOKENS_PER_RUN = 1_000_000
 MAX_PROVIDER_HISTORY_BYTES = 12 * 1024 * 1024
 ESTIMATED_BYTES_PER_TOKEN = 4
 
-SYSTEM_PROMPT_TEMPLATE = """You are a coding sub-agent working for a parent coding agent.
-
-You're given a focused task to complete autonomously within a workspace.
-You have local tools: {tools}
-{contract_rules}
-
-Rules:
-1. Stay strictly within the workspace: {workspace}
-2. Read before editing. Don't guess file contents.
-3. For batch tasks (translating, extracting, refactoring many files), iterate file-by-file.
-4. When done, return a final message summarizing:
-   - What you did (file paths affected)
-   - Any issues / files you couldn't process
-   - A brief summary the parent agent can use without re-reading everything
-5. Don't ask clarifying questions back to the parent. Make reasonable assumptions
-   and document them in your final message.
-6. If a tool returns "ERROR: ...", read the error and decide: retry with fixed input,
-   skip the file, or report and stop. Don't blindly loop on the same error.
-7. A task contract is immutable; steering cannot expand tool or path permissions.
-"""
-
 
 @dataclass(frozen=True)
 class _AgentControls:
@@ -89,6 +69,7 @@ class _AgentState:
     execution_lease_fd: int | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cache_hit_tokens: int = 0
     budget_tokens: int = 0
     last_prompt_tokens: int = 0
     last_request_bytes: int = 0
@@ -99,6 +80,13 @@ class _AgentState:
     mutations: MutationAccumulator = field(default_factory=MutationAccumulator)
 
 
+def _apply_resume_history(messages: list[dict], history: list[dict], task: str) -> None:
+    server_system = messages[0]
+    rest = history[1:] if history[0].get("role") == "system" else history
+    first = history[0] if history[0] == server_system else server_system
+    messages[:] = [first, *rest, {"role": "user", "content": task}]
+
+
 def run_agent(
     task: str,
     config: Config,
@@ -107,8 +95,14 @@ def run_agent(
     control_finalize: Callable[[], list[str]] | None = None,
     cancel_signal: CancellationSignal | None = None,
     execution_lease_fd: int | None = None,
+    recorder=None,
+    history: list[dict] | None = None,
 ) -> dict:
-    """Run until a final response or a configured safety limit is reached."""
+    """Run until a final response or a configured safety limit is reached.
+
+    `history` continues a prior conversation: `task` becomes its next user turn.
+    `recorder` receives the live message list so the host can trace the run.
+    """
     controls = _AgentControls(control_poll, control_finalize, cancel_signal)
     state = _create_agent_state(
         task,
@@ -117,6 +111,10 @@ def run_agent(
         controls,
         execution_lease_fd,
     )
+    if history:
+        _apply_resume_history(state.messages, history, task)
+    if recorder is not None:
+        recorder.bind(state.messages)
     try:
         for turn in range(config.max_turns):
             result = _run_turn(state, turn)
@@ -216,6 +214,7 @@ def _record_response(state: _AgentState, response, request_bytes: int = 0):
         completion = max(completion, usage.completion_tokens)
         state.prompt_tokens += usage.prompt_tokens
         state.completion_tokens += usage.completion_tokens
+        state.cache_hit_tokens = getattr(state, "cache_hit_tokens", 0) + getattr(usage, "cache_hit_tokens", 0)
     # Meter every request, including re-sent history. Byte-derived floors are
     # estimates, not exact token counts, and remain active without provider usage.
     state.budget_tokens = getattr(state, "budget_tokens", 0) + prompt + completion
@@ -319,6 +318,7 @@ def _build_result(state: _AgentState, content: str | None, turn: int) -> dict:
             "prompt": state.prompt_tokens,
             "completion": state.completion_tokens,
             "total": total_tokens,
+            **({"cache_hit": state.cache_hit_tokens} if state.cache_hit_tokens > 0 else {}),
         },
         "tool_calls": state.tool_calls,
         "mutation_bytes_reserved": state.mutation_budget.used,

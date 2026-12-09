@@ -16,7 +16,6 @@ from .file_identity import FileIdentity, MissingFile, WorkspaceFileNotFound
 from .safety import SandboxViolation, resolve_safe_path
 from .policy_enforcement import enforce_current_file_policy
 from .transaction_records import (
-    MAX_WARNING_BYTES,
     _DIGEST,
     _IDENTITY,
     _ID,
@@ -28,6 +27,7 @@ from .transaction_records import (
     _encode_record,
     _validate_warning,
 )
+from .transaction_lineage import mark_superseded, select_ack_entries
 from .workspace_guard import bind_workspace_identity, require_workspace_identity
 
 JOURNAL_DIRECTORY = Path.home() / ".deepseek-mcp" / "transactions"
@@ -213,12 +213,12 @@ class _PosixStore:
             _write_all(descriptor, data)
             os.fsync(descriptor)
             temp_info = os.fstat(descriptor)
-            self._publish(temporary, name, temp_info, baseline)
+            self._publish(temporary, name, baseline)
         finally:
             os.close(descriptor)
             self._remove_owned(temporary, locals().get("temp_info"))
     def _publish(
-        self, temporary: str, name: str, temp_info: os.stat_result,
+        self, temporary: str, name: str,
         baseline: os.stat_result | None,
     ) -> None:
         current = os.stat(name, dir_fd=self.directory, follow_symlinks=False) if baseline else None
@@ -443,18 +443,21 @@ def _classify(config, record: _StoredRecord) -> dict[str, object]:
         else:
             status = "uncertain"
     return record.public_payload(status)
+def _classify_all(config, records: list[_StoredRecord]) -> list[dict[str, object]]:
+    payloads = [_classify(config, record) for record in records]
+    mark_superseded(payloads, records)
+    return payloads
+def _load_records(store, identity: str) -> list[tuple[_StoredRecord, os.stat_result]]:
+    entries = [store.read(name) for name in store.names()]
+    if any(entry is None for entry in entries):
+        raise TransactionJournalError("journal record vanished while enumerating")
+    decoded = [(_decode(entry[0]), entry[1]) for entry in entries if entry is not None]
+    return [(record, version) for record, version in decoded if record.workspace_identity == identity]
 def pending_records(config) -> list[dict[str, object]]:
     identity = _workspace_identity(config)
-    records: list[_StoredRecord] = []
     with _store(identity) as store:
-        for name in store.names():
-            existing = store.read(name)
-            if existing is None:
-                raise TransactionJournalError("journal record vanished while enumerating")
-            record = _decode(existing[0])
-            if record.workspace_identity == identity:
-                records.append(record)
-    return [_classify(config, record) for record in records]
+        records = [record for record, _version in _load_records(store, identity)]
+    return _classify_all(config, records)
 def _ack_ids(ids) -> list[str]:
     if isinstance(ids, (str, bytes)):
         raise TransactionJournalError("acknowledgement ids must be an iterable")
@@ -466,23 +469,16 @@ def _ack_ids(ids) -> list[str]:
             raise TransactionJournalError("too many acknowledgement ids")
         values.add(_transaction_id(value))
     return sorted(values)
-def acknowledge(config, ids) -> list[str]:
+def acknowledge(config, ids, force: bool = False) -> list[str]:
     identity = _workspace_identity(config)
     identifiers = _ack_ids(ids)
     entries = []
     deleting = False
     try:
         with _store(identity) as store:
-            for identifier in identifiers:
-                existing = store.read(_name(identifier))
-                if existing is None:
-                    continue
-                record = _decode(existing[0])
-                if record.workspace_identity != identity:
-                    continue
-                if _classify(config, record)["status"] not in {"committed", "not_committed"}:
-                    raise TransactionJournalError("cannot acknowledge a mutation whose current file matches neither its committed nor original baseline state")
-                entries.append((identifier, existing[1]))
+            loaded = _load_records(store, identity)
+            payloads = _classify_all(config, [record for record, _v in loaded])
+            entries = select_ack_entries(loaded, payloads, identifiers, force)
             deleting = bool(entries)
             for identifier, version in entries:
                 store.delete(_name(identifier), version)

@@ -24,6 +24,15 @@ own agent loop inside the configured workspace.
   or cancel a background job.
 - `get_deepseek_recovery()` / `acknowledge_deepseek_mutations(transaction_ids)`
   — inspect and acknowledge exact reviewed coding-mutation records.
+- `list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)` /
+  `get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)`
+  — list recent sessions (read-only, current conversation by default) or trace
+  actions (`view="trace"`) and raw messages (works on live running jobs too).
+- `resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)` /
+  `resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)`
+  — continue a finished or stopped coding/readonly session (capability-pinned).
+- `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)`
+  — explicitly delete stored sessions when requested by the user (supports `dry_run`).
 
 `task` gives the goal and acceptance criteria; optional `context` gives paths,
 constraints, and conventions. `job_id` comes from `start_*`; `message` is an
@@ -43,13 +52,23 @@ current MCP session.
 `Write`, `Edit`, and `NotebookEdit` mutations are durably journaled before
 commit. Trusted-host Bash runs outside that journal and can change workspace
 files without ever appearing in `get_deepseek_recovery`; after any run where
-Bash executed, inspect the workspace independently. After any result that
-contains mutations, call `get_deepseek_recovery`, verify each reported file,
-then pass the exact transaction IDs to
-`acknowledge_deepseek_mutations(transaction_ids)`. Do the same after
-cancellation, disconnection, or MCP restart before retrying. A new delegation
-fails closed while unacknowledged records remain; recovery query/ack does not
-require a working provider API key.
+Bash executed, inspect the workspace independently. New delegation is never
+blocked by journal records: consistent ones are pruned automatically and
+diverged (`uncertain`) records are archived to `discarded-mutations.jsonl` and
+dropped, while `get_deepseek_recovery` and
+`acknowledge_deepseek_mutations(transaction_ids)` remain available for explicit
+review. Recovery query/ack does not require a working provider API key.
+
+Every delegation records a traceable `session_id` (matching `job_id` for
+background runs), including failures and cancellations. Pass `conversation_id`
+and optional `label` to isolate parallel sessions (`CODEX_THREAD_ID` is read
+automatically when omitted). Prefer `view="trace"` before pulling raw messages,
+and prefer `resume_deepseek` / `resume_deepseek_readonly` (matching the original
+capability) for same-topic follow-ups while `context_health` is `"healthy"`.
+Sessions auto-compress losslessly after 7 days (archived host chats are kept)
+and are only removed when synced with a confirmed deleted host conversation
+(`deepseek-mcp sync-deleted`), explicitly deleted via `delete_deepseek_sessions`,
+or opted into `DEEPSEEK_SESSION_TTL_DAYS` / `DEEPSEEK_SESSION_AUTO_DELETE=on`.
 
 Steering is applied at safe points between model/tool operations. Cancellation wakes retry backoff and promptly terminates an in-flight provider or local-tool subprocess. If a newer steering instruction arrives before a planned tool call executes, stale remaining tool calls may be skipped and DeepSeek will re-plan from the latest instruction.
 

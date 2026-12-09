@@ -119,7 +119,8 @@ and gets a result back. Token savings are end-to-end.
 - **Bash execution**: bounded credential-isolated trusted-host commands through the tool-child boundary
 - **Workspace path boundary** for file tools, with outbound symlinks rejected
 - **Cross-process execution lease** so two MCP servers cannot run DeepSeek concurrently against the same workspace
-- **Crash-safe mutation journal for Write / Edit / NotebookEdit** with recovery query, file verification, and exact acknowledgement before another delegation; trusted-host Bash changes are not journaled
+- **Crash-safe mutation journal for Write / Edit / NotebookEdit** with automatic non-blocking pruning on the next delegation (archiving diverged `uncertain` records to `discarded-mutations.jsonl`) and optional manual recovery query/ack; trusted-host Bash changes are not journaled
+- **Traceable, resumable sessions** stored under `~/.deepseek-mcp/sessions/` with `conversation_id`/`label` isolation, `view="trace"` compact action logs, capability-pinned `resume_deepseek` / `resume_deepseek_readonly` continuation, lossless 7-day gzip archival, host-synced deletion (`sync-deleted`), and explicit `delete_deepseek_sessions` cleanup (`DEEPSEEK_SESSIONS=off` to disable)
 - **Explicit network retry policy** with OpenAI SDK internal retries disabled to avoid nested retry amplification in proxy/TLS-timeout environments
 - **Claude Code skill + `/ds` command** for delegation policy and forced delegation
 
@@ -127,9 +128,8 @@ and gets a result back. Token savings are end-to-end.
 
 The four delegation entry points accept one additive optional argument,
 `model="flash" | "pro"`. Existing calls that omit it remain valid and now default
-to the Flash profile. Background-job and recovery tools remain additive.
-Mutation-capable legacy hosts must adopt the recovery query/verify/ack handshake
-before starting another delegation; read-only use needs no change.
+to the Flash profile. Background-job, session-tracing/resuming, and recovery tools
+remain additive, and mutation journaling no longer blocks new delegations.
 Clients should not parse health/error text byte-for-byte because diagnostics are now more specific. Provider calls use an OpenAI-compatible Chat Completions API, including DeepSeek's [compatible endpoint](https://api-docs.deepseek.com/api/create-chat-completion/).
 Local Python module signatures are implementation details rather than a stable
 public API.
@@ -222,6 +222,45 @@ If a steering message arrives after DeepSeek has planned tool calls but before a
 
 Only **one DeepSeek execution per canonical workspace** may run at a time, including executions started by separate MCP server processes. This lease coordinates DeepSeek MCP executions only; it cannot prevent the host agent, IDE, user, or another local process from changing the workspace. While a coding background job is running, the host should steer, query, or cancel that job rather than independently mutate the same workspace, then resume host-side edits after the job reaches a terminal state. Background job IDs and results are session-scoped; collect the result before closing the host session.
 
+### Session tracing & continuation
+
+Every run (including failures and cancellations) records owner-only metadata and
+conversation history under `~/.deepseek-mcp/sessions/` (set
+`DEEPSEEK_SESSIONS=off` to disable). Each response ends with
+`[deepseek-mcp session] <session_id>`, and background jobs reuse `job_id`:
+
+```text
+list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)
+get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)
+resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)
+```
+
+- **Conversation & capability isolation**: pass `conversation_id` (inferred
+  automatically from `CODEX_THREAD_ID`/`ANTIGRAVITY_CONVERSATION_ID`/`CLAUDE_SESSION_ID`
+  when bound) and optional `label` (`list_deepseek_sessions` is pure read-only and
+  filters to the caller's conversation; `get_deepseek_session`, `resume_deepseek*`,
+  and `delete_deepseek_sessions` require matching `conversation_id` unless
+  `allow_cross_conversation=True`; `resume_deepseek` and `resume_deepseek_readonly`
+  pin coding vs readonly).
+- **Lightweight tracing**: `get_deepseek_session(..., view="trace")` returns a
+  compact action summary plus `files_read`/`files_modified`/`commands_run` and
+  `context_health` (works live on running jobs too).
+- **Lossless storage by default, host-synced deletion**: transcripts
+  automatically compress to `.messages.json.gz` after 7 days
+  (`DEEPSEEK_SESSION_ARCHIVE_DAYS`) while remaining transparently readable and
+  resumable, and are **never silently deleted by time/cap defaults** (archived
+  host conversations stay untouched). Delete explicitly via
+  `delete_deepseek_sessions` (supports `dry_run=True`), or run
+  `deepseek-mcp sync-deleted` (also triggered on server startup and optional
+  `SessionStart` hooks for Antigravity / Claude Code / Codex) to remove
+  sub-sessions only when their confirmed host conversation was actually deleted.
+  Opt-in TTL/cap eviction is available via `DEEPSEEK_SESSION_TTL_DAYS` /
+  `DEEPSEEK_SESSION_AUTO_DELETE=on` and `DEEPSEEK_SESSION_MAX_MB`; stale empty
+  `transactions/*/` dirs are pruned and `discarded-mutations.jsonl` rotates at 2 MB
+  under a cross-process file lock.
+
 ### Mutation recovery
 
 Mutations committed through `Write`, `Edit`, and `NotebookEdit` are journaled
@@ -238,7 +277,15 @@ get_deepseek_recovery()
 acknowledge_deepseek_mutations(transaction_ids)
 ```
 
-New delegation fails closed until the exact reviewed IDs are acknowledged.
+Delegation is never blocked by journal records. Before each delegation the
+journal is cleared: consistent records (`committed`, `not_committed`) and earlier
+edits a later edit superseded (`superseded`) are simply pruned, and `uncertain`
+records (the file no longer matches, e.g. the host or someone else edited it
+afterwards) are first appended to `discarded-mutations.jsonl` next to the
+journal for audit, then dropped. `get_deepseek_recovery` and
+`acknowledge_deepseek_mutations` remain available for manual review; the manual
+acknowledgement still refuses `uncertain` records. Only an unreadable journal
+still fails closed.
 Recovery works without a valid DeepSeek API credential and never deletes or
 rolls back workspace files.
 

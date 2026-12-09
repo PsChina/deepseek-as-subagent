@@ -24,29 +24,25 @@ from threading import Event, Lock
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 
-from . import __version__
+from . import __version__, session_gc, session_host_sync, session_store, transaction_journal
 from .agent_loop import AgentIncompleteResponse, AgentLoopCancelled, AgentLoopError
 from .provider_retry import AgentBudgetExceeded, MutationOutcomeError, MutationOutcomeCancelled, ProviderOutputError
 from .mutation_outcome import mutation_failure_message, records_from_result
 from .config import Config
 from .policy_engine import bind_task_contract
-from .contract_api import register_contract_tools
-from .execution_profile import (
-    CODING_PROFILE, READONLY_PROFILE, ExecutionProfile, configure_delegation,
-)
+from .session_runner import ORIGIN, active_session_ids, append_session_hint, make_origin
+from .tool_extensions import register_extension_tools
+from .execution_profile import CODING_PROFILE, READONLY_PROFILE, ExecutionProfile, configure_delegation
 from .host_instructions import HOST_INSTRUCTIONS as _HOST_INSTRUCTIONS
 from .job_manager import DeepSeekJobManager, JobBusy, JobError, validate_delegation_input
 from .model_selection import ModelChoice, resolve_profile
 from .private_logging import PrivateBoundedLogStream
 from .result_format import format_sync_result as _format_sync_result
 from .process_hardening import disable_core_dumps
-from .transaction_recovery import (
-    TransactionRecoveryError, acknowledge_with_lease,
-    load_recovery_config, query_with_lease,
-)
+from .transaction_recovery import TransactionRecoveryError, acknowledge_with_lease, load_recovery_config, query_with_lease
 
 _VALID_MODES = frozenset({"auto", "off"})
 def _deepseek_mode() -> str:
@@ -130,45 +126,13 @@ def _ensure_runtime_logging() -> None:
 mcp = FastMCP("deepseek-mcp", instructions=_HOST_INSTRUCTIONS)
 job_manager = DeepSeekJobManager()
 
-_READ_ONLY = ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
-)
-_AGENT_EXECUTION = ToolAnnotations(
-    readOnlyHint=False,
-    destructiveHint=True,
-    idempotentHint=False,
-    openWorldHint=True,
-)
-_READONLY_AGENT_EXECUTION = ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=False,
-    openWorldHint=True,
-)
-_AGENT_CONTROL = ToolAnnotations(
-    readOnlyHint=False,
-    destructiveHint=True,
-    idempotentHint=False,
-    openWorldHint=True,
-)
-_LOCAL_CANCELLATION = ToolAnnotations(
-    readOnlyHint=False,
-    destructiveHint=True,
-    idempotentHint=True,
-    openWorldHint=False,
-)
-_RESULT_WITH_BOOKKEEPING = ToolAnnotations(
-    readOnlyHint=False,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
-)
-_RECOVERY_ACK = ToolAnnotations(
-    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False,
-)
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+_AGENT_EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+_READONLY_AGENT_EXECUTION = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+_AGENT_CONTROL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+_LOCAL_CANCELLATION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+_RESULT_WITH_BOOKKEEPING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+_RECOVERY_ACK = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 @mcp.tool(annotations=_READ_ONLY)
 def ping() -> str:
@@ -195,7 +159,7 @@ def ping() -> str:
 
 @mcp.tool(annotations=_RESULT_WITH_BOOKKEEPING)
 def get_deepseek_recovery() -> str:
-    """List pending mutation outcomes as committed, not_committed, or uncertain."""
+    """List pending mutation outcomes as committed, not_committed, superseded, or uncertain."""
     try:
         records = query_with_lease(load_recovery_config())
     except (RuntimeError, TransactionRecoveryError) as error:
@@ -204,7 +168,7 @@ def get_deepseek_recovery() -> str:
 
 @mcp.tool(annotations=_RECOVERY_ACK)
 def acknowledge_deepseek_mutations(transaction_ids: list[str]) -> str:
-    """Acknowledge exact IDs only when files match the committed or original baseline state."""
+    """Acknowledge reviewed IDs (and cascade superseded edits for those files) when safe."""
     try:
         removed, pending = acknowledge_with_lease(
             load_recovery_config(), transaction_ids
@@ -295,11 +259,7 @@ async def _run_sync_cancellable(full_task: str, config: Config) -> dict:
                 raise MutationOutcomeCancelled(message, tuple(records)) from None
         raise
 
-async def _delegate(task: str, context: str, profile: ExecutionProfile, model: ModelChoice, contract: dict | None = None) -> str:
-    try:
-        config, full_task = _prepare_sync_request(task, context, profile, model, contract)
-    except JobError as e:
-        return str(e)
+async def _delegate_with_config(full_task: str, config: Config, task_len: int) -> str:
     try:
         result = await _run_sync_cancellable(full_task, config)
     except JobBusy as e:
@@ -308,33 +268,54 @@ async def _delegate(task: str, context: str, profile: ExecutionProfile, model: M
         return f"ERROR: DeepSeek execution blocked: {e}"
     except MutationOutcomeError as e:
         logger.error("DeepSeek delegation stopped category=mutation_outcome")
-        return f"ERROR: {e}"
+        return append_session_hint(f"ERROR: {e}", e)
     except AgentBudgetExceeded as e:
         logger.error("DeepSeek delegation failed category=agent reason=%s", e)
-        return f"ERROR: DeepSeek agent loop failed: {e}"
+        return append_session_hint(f"ERROR: DeepSeek agent loop failed: {e}", e)
     except (AgentIncompleteResponse, ProviderOutputError) as e:
         logger.error("DeepSeek delegation failed category=incomplete")
-        return f"ERROR: DeepSeek delegation incomplete: {e}"
-    except AgentLoopError:
+        return append_session_hint(f"ERROR: DeepSeek delegation incomplete: {e}", e)
+    except AgentLoopError as e:
         logger.error("DeepSeek delegation failed category=agent")
-        return "ERROR: DeepSeek agent loop failed"
-    except Exception:
+        return append_session_hint("ERROR: DeepSeek agent loop failed", e)
+    except Exception as e:
         logger.error("DeepSeek delegation failed category=internal")
-        return "ERROR: unexpected DeepSeek failure"
-
+        return append_session_hint("ERROR: unexpected DeepSeek failure", e)
     _log_sync_completion(result)
-    _record_usage(len(task), result)
+    _record_usage(task_len, result)
     return _format_sync_result(result)
 
+
+async def _delegate(
+    task: str, context: str, profile: ExecutionProfile, model: ModelChoice,
+    contract: dict | None = None, conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
+    try:
+        config, full_task = _prepare_sync_request(task, context, profile, model, contract)
+    except JobError as e:
+        return str(e)
+    token = ORIGIN.set(make_origin(conversation_id, label, ctx, model_choice=model)) if ORIGIN.get() is None else None
+    try:
+        return await _delegate_with_config(full_task, config, len(task))
+    finally:
+        if token is not None:
+            ORIGIN.reset(token)
+
 @mcp.tool(annotations=_AGENT_EXECUTION)
-async def delegate_to_deepseek(task: str, context: str = "", model: ModelChoice = "flash") -> str:
+async def delegate_to_deepseek(
+    task: str, context: str = "", model: ModelChoice = "flash",
+    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
     """Run a full coding delegation; Flash is default, Pro is for hard tasks."""
-    return await _delegate(task, context, CODING_PROFILE, model)
+    return await _delegate(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx)
 
 @mcp.tool(annotations=_READONLY_AGENT_EXECUTION)
-async def delegate_to_deepseek_readonly(task: str, context: str = "", model: ModelChoice = "flash") -> str:
+async def delegate_to_deepseek_readonly(
+    task: str, context: str = "", model: ModelChoice = "flash",
+    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
     """Run pure file analysis; Flash is default, Pro is for hard tasks."""
-    return await _delegate(task, context, READONLY_PROFILE, model)
+    return await _delegate(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx)
 
 
 def _prepare_sync_request(task: str, context: str, profile: ExecutionProfile, model: ModelChoice = "flash", contract: dict | None = None) -> tuple[Config, str]:
@@ -372,24 +353,37 @@ def _log_sync_completion(result: dict) -> None:
     )
 
 
-def _start_delegation(task: str, context: str, profile: ExecutionProfile, model: ModelChoice, contract: dict | None = None) -> str:
+def _start_delegation(
+    task: str, context: str, profile: ExecutionProfile, model: ModelChoice,
+    contract: dict | None = None, conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
+    token = ORIGIN.set(make_origin(conversation_id, label, ctx, model_choice=model)) if ORIGIN.get() is None else None
     try:
         config = _load_config(profile, model) if contract is None else _load_config(profile, model, contract)
         payload = job_manager.start(task, context, config)
     except JobError as e:
         return _json({"ok": False, "error": str(e)})
+    finally:
+        if token is not None:
+            ORIGIN.reset(token)
     logger.info("Background DeepSeek job started: %s model=%s", payload["job_id"], model)
     return _json({"ok": True, **payload})
 
 @mcp.tool(annotations=_AGENT_EXECUTION)
-def start_deepseek(task: str, context: str = "", model: ModelChoice = "flash") -> str:
+def start_deepseek(
+    task: str, context: str = "", model: ModelChoice = "flash",
+    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
     """Start a coding job; Flash is default, Pro is for hard tasks."""
-    return _start_delegation(task, context, CODING_PROFILE, model)
+    return _start_delegation(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx)
 
 @mcp.tool(annotations=_READONLY_AGENT_EXECUTION)
-def start_deepseek_readonly(task: str, context: str = "", model: ModelChoice = "flash") -> str:
+def start_deepseek_readonly(
+    task: str, context: str = "", model: ModelChoice = "flash",
+    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+) -> str:
     """Start a read-only job; Flash is default, Pro is for hard tasks."""
-    return _start_delegation(task, context, READONLY_PROFILE, model)
+    return _start_delegation(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx)
 
 @mcp.tool(annotations=_READ_ONLY)
 def get_deepseek_status(job_id: str) -> str:
@@ -473,22 +467,22 @@ def _record_usage(task_length: int, result: dict) -> bool:
         return False
 
 
-register_contract_tools(mcp, _delegate, _start_delegation, CODING_PROFILE, READONLY_PROFILE, _AGENT_EXECUTION, _READONLY_AGENT_EXECUTION)
+register_extension_tools(mcp, _delegate, _start_delegation, CODING_PROFILE, READONLY_PROFILE, _AGENT_EXECUTION, _READONLY_AGENT_EXECUTION)
 
 
 def main() -> None:
     """CLI entrypoint."""
     try:
         disable_core_dumps()
+        if len(sys.argv) > 1 and sys.argv[1] == "sync-deleted":
+            raise SystemExit(session_host_sync.cli_main(sys.argv[2:]))
         mode = _deepseek_mode()
     except (RuntimeError, JobError):
         raise SystemExit(1) from None
     _ensure_runtime_logging()
-    logger.info(
-        "deepseek-mcp v%s starting (mode=%s)",
-        __version__,
-        mode,
-    )
+    session_store.enable()
+    session_gc.start_background_startup_gc(session_store.sessions_root(), transaction_journal.JOURNAL_DIRECTORY, active_session_ids)
+    logger.info("deepseek-mcp v%s starting (mode=%s)", __version__, mode)
     try:
         mcp.run()
     except Exception as e:

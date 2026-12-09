@@ -1,8 +1,14 @@
 """Workspace-leased recovery access for durable mutation intents."""
 from __future__ import annotations
 
+import json
+import logging
+import os
+import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
+from . import session_io, transaction_journal as journal, windows_file_io
 from .config import Config, _load_data, _load_workspace
 from .execution_lock import (
     WorkspaceExecutionLease,
@@ -10,6 +16,8 @@ from .execution_lock import (
     WorkspaceLockError,
     acquire_workspace_lease,
 )
+from .private_logging import PrivateBoundedLogStream
+from .transaction_lineage import ACKNOWLEDGEABLE
 from .transaction_journal import (
     JournalAcknowledgementOutcomeUncertain,
     TransactionJournalError,
@@ -17,13 +25,12 @@ from .transaction_journal import (
     pending_records,
 )
 
+logger = logging.getLogger(__name__)
+MAX_DISCARDED_ARCHIVE_BYTES = 2 * 1024 * 1024
+
 
 class TransactionRecoveryError(RuntimeError):
     """Recovery state is unavailable or has not been acknowledged."""
-
-
-class TransactionRecoveryRequired(TransactionRecoveryError):
-    """A prior workspace mutation must be reviewed before delegation."""
 
 
 def load_recovery_config() -> Config:
@@ -32,17 +39,84 @@ def load_recovery_config() -> Config:
     return Config(api_key="", workspace=_load_workspace(data), allowed_tools=[])
 
 
+def _clear_records(config: Config, ids: list[str], *, force: bool) -> None:
+    if not ids:
+        return
+    try:
+        acknowledge(config, ids, force=force)
+    except (TransactionJournalError, JournalAcknowledgementOutcomeUncertain) as error:
+        logger.warning(
+            "journal cleanup failed force=%s count=%d category=%s",
+            force, len(ids), type(error).__name__,
+        )
+        raise TransactionRecoveryError(
+            "transaction recovery cleanup failed safely; call get_deepseek_recovery before retrying"
+        ) from None
+
+
 def require_no_pending(config: Config) -> None:
-    """Fail closed while the caller owns the workspace execution lease."""
+    """Clear prior mutation records so delegation is never blocked by them.
+
+    Consistent/superseded records are pruned; unexplained (`uncertain`) records
+    are first durably archived to `discarded-mutations.jsonl` and only cleared
+    once archival succeeds. Archival or journal failures remain fail-closed.
+    """
     records = _pending(config)
     if not records:
         return
-    identifiers = ", ".join(str(record["transaction_id"]) for record in records)
-    raise TransactionRecoveryRequired(
-        "workspace has unacknowledged mutation transactions "
-        f"({identifiers}); call get_deepseek_recovery, verify the files, then "
-        "call acknowledge_deepseek_mutations; DO NOT RETRY"
-    )
+    ack_ids = [str(r["transaction_id"]) for r in records if r["status"] in ACKNOWLEDGEABLE]
+    unexplained = [r for r in records if r["status"] not in ACKNOWLEDGEABLE]
+    _clear_records(config, ack_ids, force=False)
+    if not unexplained:
+        return
+    if not _archive_unexplained(unexplained):
+        raise TransactionRecoveryError("failed to archive unexplained mutation records before clearing")
+    _clear_records(config, [str(r["transaction_id"]) for r in unexplained], force=True)
+
+
+def _archive_posix(archive: Path, records: list[dict[str, object]], stamp: str) -> bool:
+    if session_io.ensure_private_dir(archive.parent, create=True) is None:
+        return False
+    stream = PrivateBoundedLogStream(archive, rotate_on_full=True, max_bytes=MAX_DISCARDED_ARCHIVE_BYTES)
+    try:
+        for record in records:
+            line = json.dumps({"discarded_at": stamp, **record}) + "\n"
+            if stream.write(line) != len(line):
+                return False
+        return True
+    finally:
+        stream.close()
+
+
+def _archive_windows(archive: Path, lines: str) -> bool:
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    windows_file_io.validate_private_path(archive.parent, directory=True)
+    try:
+        info = os.lstat(archive)
+        if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_size >= MAX_DISCARDED_ARCHIVE_BYTES:
+            os.replace(archive, archive.with_name(f"{archive.name}.1"))
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    descriptor = os.open(archive, flags, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+        handle.write(lines)
+    return True
+
+
+def _archive_unexplained(records: list[dict[str, object]]) -> bool:
+    if not records:
+        return True
+    archive = Path(journal.JOURNAL_DIRECTORY).parent / "discarded-mutations.jsonl"
+    stamp = datetime.now(timezone.utc).isoformat()
+    try:
+        if os.name == "nt":
+            lines = "".join(json.dumps({"discarded_at": stamp, **record}) + "\n" for record in records)
+            return _archive_windows(archive, lines)
+        return _archive_posix(archive, records, stamp)
+    except (OSError, ValueError, windows_file_io.WindowsPathError) as error:
+        logger.warning("discarded mutation archive failed category=%s", type(error).__name__)
+        return False
 
 
 def query_with_lease(

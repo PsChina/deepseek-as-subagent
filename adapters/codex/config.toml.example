@@ -16,6 +16,11 @@ enabled_tools = [
   "get_deepseek_result",
   "get_deepseek_recovery",
   "acknowledge_deepseek_mutations",
+  "list_deepseek_sessions",
+  "get_deepseek_session",
+  "resume_deepseek",
+  "resume_deepseek_readonly",
+  "delete_deepseek_sessions",
 ]
 startup_timeout_sec = 20
 tool_timeout_sec = 18060
@@ -25,6 +30,7 @@ env_vars = [
   "OPENAI_API_KEY",
   "DEEPSEEK_WORKSPACE",
   "DEEPSEEK_MODE",
+  "CODEX_THREAD_ID",
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "ALL_PROXY",
@@ -60,6 +66,11 @@ approval_mode = "approve"
 # - get_deepseek_result(job_id)
 # - get_deepseek_recovery()
 # - acknowledge_deepseek_mutations(transaction_ids)
+# - list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)
+# - get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)
+# - resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+# - resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)
+# - delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)
 # - ping()
 #
 # Provider credentials/config live in ~/.deepseek-mcp/config.json rather

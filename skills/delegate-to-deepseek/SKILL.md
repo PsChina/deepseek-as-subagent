@@ -1,6 +1,6 @@
 ---
 name: delegate-to-deepseek
-description: 默认把中等及以下、批量、重复或机械任务作为完整逻辑单元派给 DeepSeek，并由主 Agent 独立验收。适用于批量改文件、扫日志、翻译、ETL、脚本、测试、文档、CRUD、单领域重构、单组件或单 endpoint。主 Agent 可基于上下文和失败代价调整派工策略；用户显式指令、安全、权限、隐私边界和派工后验证不可突破。DEEPSEEK_MODE=off 时跳过。
+description: 默认把中等及以下、批量、重复或机械任务作为完整逻辑单元派给 DeepSeek，并由主 Agent 独立验收。每次委派自动生成带 conversation_id / label 归属隔离的可追溯 session_id，支持通过 list_deepseek_sessions（纯只读、默认仅本对话）与 get_deepseek_session(..., view="trace") 轻量实时或事后回溯动作轨迹，并用能力固化的 resume_deepseek / resume_deepseek_readonly 延续上下文继续派工以复用已读上下文与前缀缓存；7 天后自动无损压缩归档、仅在宿主确认主对话已删除或用户要求时清理（归档主对话不删），写文件事务日志支持自动清理与存档不阻塞连续委派。适用于批量改文件、扫日志、翻译、ETL、脚本、测试、文档、CRUD、单领域重构、单组件或单 endpoint。主 Agent 可基于上下文和失败代价调整派工策略；用户显式指令、安全、权限、隐私边界和派工后验证不可突破。DEEPSEEK_MODE=off 时跳过。
 ---
 
 # delegate-to-deepseek — 主 Agent 派工准则
@@ -16,24 +16,37 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 - coding 能力固定为 Read / Write / Edit / Bash / Glob / Grep / NotebookEdit；readonly 固定为 Read / Glob / Grep。不得通过 task、steering 或其它参数提权。
 - coding Bash 是受边界约束的 trusted-host Bash，不是操作系统级沙箱。
 - 派工结果必须由主 Agent 独立验证，失败由主 Agent 收口。
-- 出现文件 mutation、取消、断连或 MCP 重启后，先调用 `get_deepseek_recovery()`，核验实际文件，再用精确 transaction IDs 调用 `acknowledge_deepseek_mutations(...)`；未确认前不要重试 mutation delegation。
+- Write / Edit / NotebookEdit 的事务日志不再阻塞后续委派：一致或已被后续编辑覆盖的记录会在下次委派前自动清理，分歧记录（`uncertain`）会先归档到 `~/.deepseek-mcp/discarded-mutations.jsonl` 再清理；`get_deepseek_recovery()` 与 `acknowledge_deepseek_mutations(...)` 仍保留用于显式复核实际文件。trusted-host Bash 的改动不进入事务日志。
 
 ## 2. API 选择
 
 | 需求 | API |
 |---|---|
-| coding，直接等结果 | `delegate_to_deepseek(task, context="", model="flash")` |
-| 纯静态文件分析，直接等结果 | `delegate_to_deepseek_readonly(task, context="", model="flash")` |
-| coding，需要 steering / status / cancel | `start_deepseek(task, context="", model="flash")` |
-| readonly，需要 steering / status / cancel | `start_deepseek_readonly(task, context="", model="flash")` |
+| coding，直接等结果 | `delegate_to_deepseek(task, context="", model="flash", conversation_id="", label="")` |
+| 纯静态文件分析，直接等结果 | `delegate_to_deepseek_readonly(task, context="", model="flash", conversation_id="", label="")` |
+| coding，需要 steering / status / cancel | `start_deepseek(task, context="", model="flash", conversation_id="", label="")` |
+| readonly，需要 steering / status / cancel | `start_deepseek_readonly(task, context="", model="flash", conversation_id="", label="")` |
 | 查询后台任务 | `get_deepseek_status(job_id)` |
 | 追加/修正后台指令 | `send_deepseek_message(job_id, message)` |
 | 取消后台任务 | `cancel_deepseek(job_id)` |
 | 获取最终结果 | `get_deepseek_result(job_id)` |
+| 列出工作区近期会话（纯只读、默认仅本对话） | `list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)` |
+| 追溯会话详情与轨迹 | `get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)` |
+| 沿已有 coding 会话继续执行新指令 | `resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)` |
+| 沿已有 readonly 会话继续只读分析 | `resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)` |
+| 显式删除已存储的会话 | `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)` |
 | 查询 mutation recovery | `get_deepseek_recovery()` |
 | 确认已核验 mutation | `acknowledge_deepseek_mutations(transaction_ids)` |
 
 只读、搜索、review 已存在文件且整个任务不执行命令/写文件时用 readonly；其余或不确定时用 coding。readonly job 后续需要 Bash 或写文件时，结束/取消后重新启动 coding job，不能 steering 提权。
+
+### 会话追溯与续做
+
+- **归属隔离（防多窗口串台）**：若宿主上下文提供 `Conversation ID`（如 Antigravity），每次调用 `delegate_*` / `start_*` / `list_deepseek_sessions` / `get_deepseek_session` / `resume_deepseek*` 时透传 `conversation_id`（在 Codex CLI 等已绑定会话环境变量的进程中自动读取无需手传）；在多仓库总工作区（如 `~/workspace`）同时传 `label`（如子仓库/主题名 `app-ios/perf`）。`list_deepseek_sessions` 默认只列出本对话会话，`get_deepseek_session` / `resume_deepseek*` / `delete_deepseek_sessions` 默认拒绝跨对话访问或操作，只有明确接力时才传 `allow_cross_conversation=True`。
+- **统一 session_id（失败也返回）**：无论成功、失败还是取消，每次委派末尾都会附带 `[deepseek-mcp session] <session_id>`（后台任务复用 `job_id`）。正常对话内直接复用拿到的 `session_id`，`/compact` 后才用 `list_deepseek_sessions` 找回。
+- **轻量追溯优先**：验收或排障先调用 `get_deepseek_session(session_id, view="trace")` 查看精简动作流水账与 `files_read` / `files_modified` / `commands_run`，避免直接拉 `view="messages"` 把大段源码倒进主上下文；后台运行中也可实时读取。
+- **能力固化与续做准则**：`resume_deepseek` 仅续做 `coding` 会话，`resume_deepseek_readonly` 仅续做 `readonly` 会话，不可跨能力混用。同模块返工/修 lint 单测、同一目标分阶段推进、失败/取消断点接力、或 Flash 不足改用 `model="pro"` 升级时优先续做（复用前缀缓存）；若切换到无关模块、`context_health == "heavy"`（如 `turns >= 20` / `tokens >= 300k` / 已截断）、`readonly` 会话需改代码、或原会话已走偏，则新开 `delegate_*`。
+- **自动无损压缩，同步宿主删对话才删**：会话持久化在 `~/.deepseek-mcp/sessions/`（`DEEPSEEK_SESSIONS=off` 可关闭）；7 天后自动 gzip 压缩归档（仍可直接追溯和续做），**不按时间或条数静默清理**，**归档主对话也不删**；通过 `deepseek-mcp sync-deleted`（在 Antigravity / Claude Code `SessionStart` hook 与 MCP 启动后台 GC 时自动触发）仅在确认主对话已被宿主彻底删除时同步清理（未知归属或探测不确定绝不误删），也可手动调用 `delete_deepseek_sessions` 清理（支持 `dry_run=True` 预览；如需按时间/容量淘汰，可设 `DEEPSEEK_SESSION_TTL_DAYS` / `DEEPSEEK_SESSION_AUTO_DELETE=on`）。带 Task Contract 的会话可追溯但不可续做。
 
 ## 3. 模型路由
 
@@ -106,9 +119,9 @@ DeepSeek 自报完成不等于完成。主 Agent 至少：
 1. 查看关键 diff / 产物。
 2. 检查 schema、接口、边界和数量级。
 3. 能运行测试/静态检查时运行。
-4. mutation 任务按 recovery 协议核验并 acknowledge。
+4. 疑有异常、漏改或中途停止时，先用 `get_deepseek_session(session_id, view="trace")` 追溯动作轨迹；确实需要原始上下文再拉 `view="messages"`；需要显式核验文件摘要时可调用 `get_deepseek_recovery()`。
 
-小问题主 Agent 直接修；明显遗漏但仍适合委派时给明确反馈重试；Flash 能力不足可新建 Pro 任务；大范围错误、权限问题或连续失败则停止派工并接管。
+小问题主 Agent 直接修；明显遗漏且 `context_health == "healthy"` 时，优先用 `resume_deepseek(session_id, "<明确反馈>", conversation_id=...)` 在原上下文中修补；Flash 能力不足可在原会话上调用 `resume_deepseek(session_id, "<补充要求>", model="pro", conversation_id=...)` 升级或新建 Pro 任务；大范围错误、权限问题或连续失败则停止派工并接管。
 
 ## 10. Fallback 与用户控制
 
@@ -117,8 +130,8 @@ DeepSeek 自报完成不等于完成。主 Agent 至少：
 | MCP / API 未配置或不可用 | 主 Agent 接管 |
 | capability/tool not allowed | 不绕过权限；接管或让 operator 调整配置 |
 | busy / workspace already owned | 处理现有 job 后再派，不并发写同一 workspace |
-| 超 max_turns / 任务过大 | 按独立逻辑单元拆分 |
-| Flash 质量不足 | 验证后新建 Pro 任务 |
+| 超 max_turns / 任务过大 | 用 `get_deepseek_session` 定位进度后按逻辑单元拆分或 `resume_deepseek` 续做 |
+| Flash 质量不足 | 验证后用 `resume_deepseek(..., model="pro")` 或新建 Pro 任务 |
 | 连续两次质量差 | 本会话停止主动派工 |
 | 用户说“派给 DS / DeepSeek”或 `/ds` | 强制派，默认 Flash；明显困难可 Pro |
 | 用户说“你自己干 / 别派” | 不派 |

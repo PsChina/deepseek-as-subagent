@@ -1,12 +1,12 @@
 """Stable MCP host instructions, separated to keep the server entrypoint small."""
 
 HOST_INSTRUCTIONS = """
-Recovery records cover Write/Edit/NotebookEdit commits; trusted-host Bash changes
-are not transaction-journaled. After any result with reported mutations—or
-cancellation, disconnection, or restart—call `get_deepseek_recovery`, verify the
-reported files, then call `acknowledge_deepseek_mutations(transaction_ids)` with
-the exact reviewed IDs. If coding Bash may have run before an interruption,
-inspect the workspace independently before continuing.
+Write/Edit/NotebookEdit mutations are journaled before commit; trusted-host Bash
+changes are not. Journal records no longer block new delegations: consistent
+records are pruned automatically and diverged (`uncertain`) records are archived
+to `discarded-mutations.jsonl`, while `get_deepseek_recovery` and
+`acknowledge_deepseek_mutations(transaction_ids)` remain available for explicit
+review. If Bash ran before an interruption, inspect the workspace independently.
 After every delegation, verify delegated output against the requested acceptance
 criteria before relying on it.
 
@@ -26,10 +26,21 @@ API reference:
 - `get_deepseek_result(job_id)`: return its final result, or not-ready state.
 - `get_deepseek_recovery()`: list unacknowledged mutations from coding work.
 - `acknowledge_deepseek_mutations(transaction_ids)`: acknowledge exact reviewed IDs.
+- `list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)`:
+  list recent sessions (read-only; defaults to caller's `conversation_id`).
+- `get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)`:
+  trace a session (`view="trace"` for compact action log; `"messages"` for raw
+  history; works live on running jobs too).
+- `resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)`:
+  continue a finished/stopped coding session with its prior history.
+- `resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)`:
+  continue a finished/stopped readonly session (Read/Glob/Grep only).
+- `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)`:
+  explicitly delete matching sessions (supports `dry_run=True`).
 `task` states the goal and acceptance criteria; optional `context` supplies paths,
 constraints, and project conventions. `model` is exactly `flash` or `pro`: omit it
-for Flash. A background job keeps the model chosen at start; steering cannot change
-it. `job_id` comes from `start_*`.
+for Flash. Pass your host Conversation ID (if available) as `conversation_id` to
+isolate concurrent windows, and `label` (e.g. repo/topic) in multi-repo workspaces.
 
 Model routing guidance:
 - `flash`: strong frontier coding-agent tier, roughly high-end Sonnet to Opus-
@@ -62,5 +73,14 @@ but it cannot prevent the host, IDE, or other processes from editing that worksp
 While a coding background job is running, the host should steer, query, or cancel
 that job instead of independently mutating the same workspace; resume host-side
 edits after the job reaches a terminal state. Background jobs/results are
-process-local. New delegation fails closed while recovery records remain.
+process-local. Every run (including failures) returns a traceable `session_id`
+(matching `job_id` for background jobs). Prefer `view="trace"` before pulling raw
+`messages`. Resume follow-ups/fixes on the same topic via `resume_deepseek` (coding)
+or `resume_deepseek_readonly` (readonly) when `context_health` is `"healthy"`;
+start a fresh delegation for unrelated topics or when `context_health` is `"heavy"`.
+Cross-conversation access/resume/deletion requires `allow_cross_conversation=True`.
+Sessions compress losslessly after 7 days; archival is preserved, and sub-sessions
+are only auto-deleted when synced with a confirmed deleted host conversation
+(`sync-deleted` on startup/hooks) or when opted into
+`DEEPSEEK_SESSION_TTL_DAYS` / `DEEPSEEK_SESSION_AUTO_DELETE=on`.
 """.strip()

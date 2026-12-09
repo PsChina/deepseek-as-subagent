@@ -19,6 +19,7 @@ def progress_of(state: object) -> dict[str, Any]:
     )
     prompt = int(getattr(state, "prompt_tokens", 0))
     completion = int(getattr(state, "completion_tokens", 0))
+    cache_hit = int(getattr(state, "cache_hit_tokens", 0))
     started = float(getattr(state, "started", 0.0))
     mutations = getattr(state, "mutations", None)
     return {
@@ -28,6 +29,7 @@ def progress_of(state: object) -> dict[str, Any]:
             "prompt": prompt,
             "completion": completion,
             "total": prompt + completion,
+            **({"cache_hit": cache_hit} if cache_hit > 0 else {}),
         },
         "mutations": mutations.payload() if mutations is not None else [],
         "duration_seconds": round(max(0.0, time.time() - started), 2) if started else 0.0,

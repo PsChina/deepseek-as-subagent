@@ -153,16 +153,23 @@ commands and tool output are not retained in the handoff.
 
 Every new durable mutation intent stores the intended file SHA-256 and, when
 available, the pre-mutation baseline: either that the target did not exist or
-the previous file SHA-256. The recovery query reports one of three states:
+the previous file SHA-256. The recovery query reports one of four states:
 
 - `committed`: the current file matches the intended replacement digest.
 - `not_committed`: the target is still absent as expected, or its content still
   matches the recorded pre-mutation baseline.
+- `superseded`: a later committed/valid edit chain of the same file began from
+  this record's result.
 - `uncertain`: the current file matches neither state, cannot be read safely,
   or belongs to a legacy journal record without baseline evidence.
 
-The acknowledgement endpoint removes only `committed` and `not_committed`
-records. An `uncertain` record remains blocked for manual inspection. Legacy
+The acknowledgement endpoint removes `committed`, `not_committed`, and
+`superseded` records (a later edit of the same file began from this record's
+result); acknowledging a file's record also removes its superseded edits. The
+same verified records are pruned automatically before the next delegation.
+`uncertain` records no longer block delegation: they are archived to
+`discarded-mutations.jsonl` and dropped, while manual acknowledgement still
+refuses them. Legacy
 version-1 records remain readable; they can be acknowledged only when the
 current file matches the recorded replacement digest. Batch acknowledgement
 validates every requested record before beginning deletion. If storage fails

@@ -25,15 +25,21 @@ EXPOSED_TOOLS = [
     *LEGACY_EXPOSED_TOOLS,
     "get_deepseek_recovery",
     "acknowledge_deepseek_mutations",
+    "list_deepseek_sessions",
+    "get_deepseek_session",
+    "resume_deepseek",
+    "resume_deepseek_readonly",
+    "delete_deepseek_sessions",
 ]
 EXECUTION_TOOLS = frozenset({
     "delegate_to_deepseek", "delegate_to_deepseek_readonly",
     "start_deepseek", "start_deepseek_readonly",
+    "resume_deepseek", "resume_deepseek_readonly",
 })
 RECOVERY_TOOLS = ("get_deepseek_recovery", "acknowledge_deepseek_mutations")
 FORWARDED_ENV_VARS = [
     "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_WORKSPACE", "DEEPSEEK_MODE",
-    "HTTP_PROXY", "HTTPS_PROXY",
+    "CODEX_THREAD_ID", "HTTP_PROXY", "HTTPS_PROXY",
     "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy",
     "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
 ]

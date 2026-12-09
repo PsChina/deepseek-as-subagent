@@ -43,7 +43,7 @@ def _open_private_file(directory_fd: int, name: str, label: str) -> int:
 class PrivateBoundedLogStream:
     """Serialize rotation and bounded appends across POSIX MCP processes."""
 
-    def __init__(self, path: Path, *, rotate_on_full: bool = False) -> None:
+    def __init__(self, path: Path, *, rotate_on_full: bool = False, max_bytes: int = MAX_LOG_BYTES) -> None:
         if os.name == "nt":
             raise OSError("secure persistent logging is unavailable on Windows")
         import fcntl
@@ -52,6 +52,7 @@ class PrivateBoundedLogStream:
         self._name = path.name
         self._rotated_name = f"{path.name}.1"
         self._rotate_on_full = rotate_on_full
+        self._max_bytes = max_bytes
         self._thread_lock = threading.Lock()
         self._closed = False
         self._directory_fd = self._open_directory(path.parent)
@@ -101,11 +102,11 @@ class PrivateBoundedLogStream:
             if (entry.st_dev, entry.st_ino) == (current.st_dev, current.st_ino):
                 os.fchmod(self._log_fd, 0o600)
                 _validate_private_file(os.fstat(self._log_fd), "server log")
-                if current.st_size <= MAX_LOG_BYTES:
+                if current.st_size <= self._max_bytes:
                     return
         self._close_log()
         descriptor = _open_private_file(self._directory_fd, self._name, "server log")
-        if os.fstat(descriptor).st_size > MAX_LOG_BYTES:
+        if os.fstat(descriptor).st_size > self._max_bytes:
             os.close(descriptor)
             self._log_fd = -1
             self._rotate_locked()
@@ -147,10 +148,10 @@ class PrivateBoundedLogStream:
                 raise ValueError("I/O operation on closed log stream")
             with self._transaction():
                 self._refresh_log_locked()
-                remaining = MAX_LOG_BYTES - os.fstat(self._log_fd).st_size
+                remaining = self._max_bytes - os.fstat(self._log_fd).st_size
                 if len(payload) > remaining and self._rotate_on_full:
                     self._rotate_locked()
-                    remaining = MAX_LOG_BYTES
+                    remaining = self._max_bytes
                 if len(payload) <= remaining:
                     self._write_all(payload)
                     written = True
