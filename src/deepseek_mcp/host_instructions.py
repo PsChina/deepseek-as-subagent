@@ -25,6 +25,8 @@ API reference:
 - `cancel_deepseek(job_id)`: cancel a background job.
 - `get_deepseek_result(job_id)`: return its final result, or not-ready state.
 - `get_deepseek_recovery()`: list unacknowledged mutations from coding work.
+- `reconcile_deepseek_session(session_id, expected_revision)`: resolve a pending
+  checkpoint effect before resuming; never replay the tool to infer its outcome.
 - `acknowledge_deepseek_mutations(transaction_ids)`: acknowledge exact reviewed IDs.
 - `list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)`:
   list recent sessions (read-only; defaults to caller's `conversation_id`).

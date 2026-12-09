@@ -94,30 +94,34 @@ def save(
     live = set(active_ids or set()) | {session_id}
     auto_del = session_gc.auto_delete_enabled()
     with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
-        prior = load_meta(workspace, session_id)
-        meta["revision"] = int((prior or {}).get("revision", 0)) + 1
-        if messages is not None:
-            if prior is not None and not prior.get("messages_sha256"):
-                previous = _read_matching_messages(directory, session_id, prior)
-                if previous is not None:
-                    prior["messages_sha256"] = hashlib.sha256(_encode_json(previous)).hexdigest()
-                    session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(prior))
-            _stage_messages(directory, session_id, meta, messages, prior)
-        elif prior is not None:
-            meta["messages_sha256"] = prior.get("messages_sha256")
-        session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(meta))
-        if messages is not None:
-            # The metadata commit is the publication point. The prior snapshot
-            # remains available on every crash before it, even after hot replace.
-            for suffix in (".messages.prev.json", ".messages.json.gz"):
-                with suppress(OSError):
-                    (directory / f"{session_id}{suffix}").unlink()
+        _publish_snapshot(directory, session_id, meta, messages, load_meta(workspace, session_id))
         if maintenance:
             session_gc.enforce_workspace_limits(
                 directory, live, max_sessions=MAX_SESSIONS_PER_WORKSPACE, allow_delete=auto_del, _locked=True,
             )
     if maintenance:
         session_gc.run_global_gc(sessions_root(), None, live, force=False, allow_delete=auto_del)
+
+
+def _publish_snapshot(directory: Path, session_id: str, meta: dict,
+                      messages: list[dict] | None, prior: dict | None) -> None:
+    meta["revision"] = int((prior or {}).get("revision", 0)) + 1
+    if messages is not None:
+        if prior is not None and not prior.get("messages_sha256"):
+            previous = _read_matching_messages(directory, session_id, prior)
+            if previous is not None:
+                prior["messages_sha256"] = hashlib.sha256(_encode_json(previous)).hexdigest()
+                session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(prior))
+        _stage_messages(directory, session_id, meta, messages, prior)
+    elif prior is not None:
+        meta["messages_sha256"] = prior.get("messages_sha256")
+    session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(meta))
+    if messages is not None:
+        # The metadata commit is the publication point. The prior snapshot
+        # remains available on every crash before it, even after hot replace.
+        for suffix in (".messages.prev.json", ".messages.json.gz"):
+            with suppress(OSError):
+                (directory / f"{session_id}{suffix}").unlink()
 
 
 def _stage_messages(directory: Path, sid: str, meta: dict, messages: list[dict], prior: dict | None) -> None:

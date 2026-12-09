@@ -86,18 +86,7 @@ def _prepare_private_dirs(resolved_target: Path) -> None:
 def ensure_private_dir(path: Path, *, create: bool = True) -> Path | None:
     """Ensure `path` (and ~/.deepseek-mcp when parented there) is an owned 0o700 dir."""
     if os.name == "nt":
-        if sys.platform != "win32":
-            return None
-        try:
-            target = path.expanduser()
-            base = Path.home() / ".deepseek-mcp"
-            if create and base in target.parents and not base.exists():
-                windows_session_io.ensure_directory(base, create=True)
-            return windows_session_io.ensure_directory(target, create=create)
-        except _WINDOWS_ERRORS as error:
-            if create:
-                raise OSError("Windows session directory is unavailable or unsafe") from error
-            return None
+        return _ensure_windows_directory(path, create=create)
     resolved_target = path.expanduser()
     if create:
         _prepare_private_dirs(resolved_target)
@@ -113,6 +102,21 @@ def ensure_private_dir(path: Path, *, create: bool = True) -> Path | None:
         raise
     except NotADirectoryError as error:
         raise OSError("session directory is not a plain directory") from error
+
+
+def _ensure_windows_directory(path: Path, *, create: bool) -> Path | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        target = path.expanduser()
+        base = Path.home() / ".deepseek-mcp"
+        if create and base in target.parents and not base.exists():
+            windows_session_io.ensure_directory(base, create=True)
+        return windows_session_io.ensure_directory(target, create=create)
+    except _WINDOWS_ERRORS as error:
+        if create:
+            raise OSError("Windows session directory is unavailable or unsafe") from error
+        return None
 
 
 def _is_safe_regular_stat(info: os.stat_result, max_bytes: int | None) -> bool:

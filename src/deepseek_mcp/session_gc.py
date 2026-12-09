@@ -162,12 +162,16 @@ def _delete_session(directory: Path, sid: str, *, expected_age: float | None = N
             if entry is None or (expected_age is not None and entry["age"] != expected_age):
                 return False
             if not dry_run:
-                for path in reversed(_session_files(directory, sid)):
-                    with suppress(FileNotFoundError):
-                        path.unlink()
+                _unlink_session_files(directory, sid)
             return True
     except OSError:
         return False
+
+
+def _unlink_session_files(directory: Path, sid: str) -> None:
+    for path in reversed(_session_files(directory, sid)):
+        with suppress(FileNotFoundError):
+            path.unlink()
 
 
 def _cleanup_orphan_tmps(directory: Path, now: float) -> None:

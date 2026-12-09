@@ -35,6 +35,9 @@ _READ_ONLY = ToolAnnotations(
 _DESTRUCTIVE_LOCAL = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False,
 )
+_RECOVERY_WRITE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False,
+)
 _LISTED_FIELDS = (
     "session_id", "status", "conversation_id", "label", "client_name", "host_kind",
     "capability", "model_choice", "runs", "turns", "tool_calls", "tokens",
@@ -432,6 +435,17 @@ def register_session_tools(mcp, delegate, coding_profile, readonly_profile, codi
         return await _resume_session(delegate, coding_profile, readonly_profile, session_id, message, model, conversation_id, allow_cross_conversation, ctx, "readonly")
 
     @mcp.tool(annotations=_DESTRUCTIVE_LOCAL)
+    def delete_deepseek_sessions(
+        session_ids: list[str] | None = None, conversation_id: str = "", label: str = "",
+        older_than_days: int = 0, archived_only: bool = False, dry_run: bool = False, allow_cross_conversation: bool = False,
+    ) -> str:
+        """Explicitly delete stored DeepSeek sessions matching at least one filter (supports dry_run)."""
+        return _delete_sessions(session_ids, conversation_id, label, older_than_days, archived_only, dry_run, allow_cross_conversation)
+    _register_recovery_tool(mcp)
+
+
+def _register_recovery_tool(mcp) -> None:
+    @mcp.tool(annotations=_RECOVERY_WRITE)
     def reconcile_deepseek_session(
         session_id: str, expected_revision: int, conversation_id: str = "",
         allow_cross_conversation: bool = False, independent_host_review: bool = False,
@@ -447,11 +461,3 @@ def register_session_tools(mcp, delegate, coding_profile, readonly_profile, codi
             ))
         except (OSError, RuntimeError, ValueError) as failure:
             return _json({"ok": False, "error": str(failure)})
-
-    @mcp.tool(annotations=_DESTRUCTIVE_LOCAL)
-    def delete_deepseek_sessions(
-        session_ids: list[str] | None = None, conversation_id: str = "", label: str = "",
-        older_than_days: int = 0, archived_only: bool = False, dry_run: bool = False, allow_cross_conversation: bool = False,
-    ) -> str:
-        """Explicitly delete stored DeepSeek sessions matching at least one filter (supports dry_run)."""
-        return _delete_sessions(session_ids, conversation_id, label, older_than_days, archived_only, dry_run, allow_cross_conversation)

@@ -32,13 +32,10 @@ def _evidence(config, pending: dict, external_review: bool) -> str:
     return "host attested independent workspace review; outcome not machine-verified; no tool was replayed"
 
 
-def _recovery_history(messages: list[dict], pending: dict, evidence: str) -> list[dict]:
+def _pending_batch(messages: list[dict], pending: dict) -> int:
     call_id = pending.get("id")
-    tool = pending.get("tool")
     if not isinstance(call_id, str):
         raise RecoveryBlocked("invalid pending tool ID")
-    # Locate the last tool batch; a tool response must never be invented for a
-    # different call or overwrite a response already durably recorded.
     index = len(messages) - 1
     while index >= 0 and messages[index].get("role") == "tool":
         index -= 1
@@ -47,28 +44,35 @@ def _recovery_history(messages: list[dict], pending: dict, evidence: str) -> lis
     calls = messages[index].get("tool_calls")
     if not isinstance(calls, list):
         raise RecoveryBlocked("invalid pending tool batch")
-    matching = [c for c in calls if isinstance(c, dict) and c.get("id") == call_id
-                and isinstance(c.get("function"), dict) and c["function"].get("name") == tool]
+    matching = [c for c in calls if _matches_call(c, pending)]
     if len(matching) != 1:
         raise RecoveryBlocked("pending tool call does not match checkpoint")
+    return index
+
+
+def _matches_call(call: object, pending: dict) -> bool:
+    if not isinstance(call, dict) or call.get("id") != pending.get("id"):
+        return False
+    fn = call.get("function")
+    return isinstance(fn, dict) and fn.get("name") == pending.get("tool")
+
+
+def _recovery_history(messages: list[dict], pending: dict, evidence: str) -> list[dict]:
+    index = _pending_batch(messages, pending)
+    call_id = pending["id"]
     result = [dict(m) for m in messages]
     answered = [m for m in result[index + 1:] if m.get("tool_call_id") == call_id]
     if len(answered) > 1:
         raise RecoveryBlocked("duplicate pending tool result")
     notice = ("RECOVERY: " + evidence + ". Inspect existing effects and re-plan; "
               "do not repeat this call merely because the prior run stopped.")
-    if answered:
-        # Keep actual tool output; add the evidence as a separate host message
-        # after any dangling sibling calls have been closed.
-        cleaned = session_store.sanitize_history_for_resume(result)
-        if not cleaned:
-            raise RecoveryBlocked("checkpoint history is invalid")
-        cleaned.append({"role": "user", "content": notice})
-        return cleaned
-    result.append({"role": "tool", "tool_call_id": call_id, "content": notice})
+    if not answered:
+        result.append({"role": "tool", "tool_call_id": call_id, "content": notice})
     cleaned = session_store.sanitize_history_for_resume(result)
     if not cleaned:
         raise RecoveryBlocked("checkpoint history is invalid")
+    if answered:
+        cleaned.append({"role": "user", "content": notice})
     return cleaned
 
 

@@ -28,6 +28,7 @@ EXPECTED_TOOLS = {
     "resume_deepseek",
     "resume_deepseek_readonly",
     "delete_deepseek_sessions",
+    "reconcile_deepseek_session",
     "delegate_to_deepseek_with_contract",
     "delegate_to_deepseek_readonly_with_contract",
     "start_deepseek_with_contract",
