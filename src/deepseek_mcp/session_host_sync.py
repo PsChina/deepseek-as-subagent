@@ -322,6 +322,10 @@ def sync_deleted_conversations(
     codex_dir: Path | None = None, claude_dir: Path | None = None,
 ) -> dict[str, object]:
     """Delete DeepSeek sub-sessions only when their confirmed host deleted the conversation."""
+    # A Windows OS label without the native Win32 runtime cannot provide the
+    # handle/ACL guarantees required by the Windows deletion probes.
+    if os.name == "nt" and sys.platform != "win32":
+        return {"ok": True, "skipped": "windows"}
     enabled, clock, deadline, ag_addr, ag_token, c_dir, cl_dir = _sync_settings(
         hosts, now, budget_seconds, antigravity_addr, antigravity_token, codex_dir, claude_dir,
     )
