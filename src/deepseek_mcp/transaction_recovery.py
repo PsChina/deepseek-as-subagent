@@ -54,8 +54,24 @@ def _clear_records(config: Config, ids: list[str], *, force: bool) -> None:
         ) from None
 
 
-def require_no_pending(config: Config) -> None:
-    """Clear prior mutation records so delegation is never blocked by them.
+def _protect_interrupted_session_evidence(config: Config, records: list[dict]) -> None:
+    # Called while the workspace execution lease is held. Do not allow normal
+    # delegation cleanup (including superseded-file cascades) to remove evidence
+    # for a recoverable session before reconciliation.
+    from . import session_store
+    ids = {record.get("transaction_id") for record in records}
+    for meta in session_store.list_meta(config.workspace, 0):
+        pending = meta.get("pending_effect")
+        if meta.get("contract_bound") or not isinstance(pending, dict):
+            continue
+        if pending.get("transaction_id") in ids:
+            raise TransactionRecoveryError(
+                "interrupted session has pending journal evidence; reconcile_deepseek_session before another delegation"
+            )
+
+
+def require_no_pending(config: Config, *, strict_resume: bool = False) -> None:
+    """Clear prior mutation records unless a recoverable session still needs them.
 
     Consistent/superseded records are pruned; unexplained (`uncertain`) records
     are first durably archived to `discarded-mutations.jsonl` and only cleared
@@ -64,8 +80,11 @@ def require_no_pending(config: Config) -> None:
     records = _pending(config)
     if not records:
         return
+    _protect_interrupted_session_evidence(config, records)
     ack_ids = [str(r["transaction_id"]) for r in records if r["status"] in ACKNOWLEDGEABLE]
     unexplained = [r for r in records if r["status"] not in ACKNOWLEDGEABLE]
+    if strict_resume and unexplained:
+        raise TransactionRecoveryError("unexplained mutation journal entries block session resume; inspect get_deepseek_recovery")
     _clear_records(config, ack_ids, force=False)
     if not unexplained:
         return

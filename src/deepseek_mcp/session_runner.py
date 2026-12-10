@@ -14,9 +14,10 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from . import agent_loop, session_gc, session_host_sync, session_io, session_store, session_trace
+from . import agent_loop, session_gc, session_host_sync, session_io, session_lease, session_store, session_trace
 from .config import Config
 from .provider_retry import AgentBudgetExceeded, MutationOutcomeError, ProviderOutputError
+from .mutation_outcome import mutation_failure_message, records_from_result
 
 logger = logging.getLogger(__name__)
 PREVIEW_CHARS = 4000
@@ -163,6 +164,8 @@ def _initial_meta(config: Config, task: str, session_id: str | None, resume: Res
     conv_id, host_kind = _resolve_ownership_pair(prior, origin)
     return {
         "version": 1, "session_id": resolved_sid, "workspace": str(config.workspace),
+        "messages_sha256": prior.get("messages_sha256"), "pending_effect": None,
+        "checkpoint_version": 1,
         "conversation_id": conv_id, "label": origin.label or prior.get("label", ""),
         "server_instance_id": SERVER_INSTANCE_ID, "client_name": origin.client_name or prior.get("client_name", ""),
         "host_kind": host_kind, "capability": config.delegation_capability,
@@ -187,6 +190,7 @@ class SessionRecorder:
         self.messages: list[dict] = []
         self._bound = False
         self._resumed = resume is not None
+        self._last_checkpoint: tuple[str, dict | None] | None = None
         self.meta = _initial_meta(config, task, session_id, resume, ORIGIN.get() or SessionOrigin())
 
     @property
@@ -210,7 +214,32 @@ class SessionRecorder:
     def start(self) -> None:
         with _ACTIVE_LOCK:
             _ACTIVE[self.session_id] = self
-        self._persist(None)
+        try:
+            self._persist(None, required=True)
+        except BaseException:
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(self.session_id, None)
+            raise
+
+    def checkpoint(self, *, pending_effect: dict | None = None) -> None:
+        """Write a durable boundary before effects and after tool responses."""
+        with self._lock:
+            stored, truncated = session_store.storable_messages(list(self.messages))
+            fingerprint = (session_store.messages_digest(stored), pending_effect)
+            if self._last_checkpoint == fingerprint:
+                return
+            old_pending = self.meta.get("pending_effect")
+            self.meta["pending_effect"] = pending_effect
+            self.meta["truncated"] = self.meta["truncated"] or truncated
+        try:
+            self._persist(stored, required=True, maintenance=False)
+            with self._lock:
+                self._last_checkpoint = (fingerprint[0], dict(pending_effect) if pending_effect is not None else None)
+        except BaseException:
+            # An inconclusive post-effect checkpoint must never clear the intent.
+            with self._lock:
+                self.meta["pending_effect"] = old_pending or pending_effect
+            raise
 
     def _apply_stats_locked(self, stats: dict[str, Any] | None) -> None:
         if not isinstance(stats, dict):
@@ -240,24 +269,29 @@ class SessionRecorder:
                     self.meta["truncated"] = self.meta["truncated"] or truncated
                 else:
                     stored = None
-            self._persist(stored)
+            self._persist(stored, required=error is None)
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(self.session_id, None)
 
-    def _persist(self, messages: list[dict] | None) -> None:
+    def _persist(self, messages: list[dict] | None, *, required: bool = False, maintenance: bool = True) -> None:
         with self._lock:
             self.meta["updated_at"] = time.time()
             meta_copy = dict(self.meta)
         try:
-            session_store.save(self.workspace, meta_copy, messages, active_ids=active_session_ids())
+            session_store.save(self.workspace, meta_copy, messages, active_ids=active_session_ids(), maintenance=maintenance)
             with self._lock:
+                self.meta["revision"] = meta_copy.get("revision")
                 if messages is not None:
                     self.meta["archived"] = False
+                    self.meta["messages_sha256"] = meta_copy.get("messages_sha256")
         except (OSError, ValueError, RuntimeError) as error:
             logger.warning("session record not persisted category=%s", type(error).__name__)
+            if required:
+                raise agent_loop.AgentLoopError("durable session checkpoint failed; execution stopped safely") from error
             return
-        _register_host_best_effort(meta_copy)
+        if maintenance:
+            _register_host_best_effort(meta_copy)
 
 
 def _register_host_best_effort(meta_copy: dict) -> None:
@@ -272,7 +306,7 @@ def _register_host_best_effort(meta_copy: dict) -> None:
 
 def mark_session_cancelled(workspace: Path, session_id: str) -> None:
     """Update persisted session status to cancelled when late cancellation wins."""
-    if os.name == "nt" or not session_store.valid_id(session_id):
+    if not session_store.valid_id(session_id):
         return
     scope = session_store.scope_directory(workspace, create=False)
     if scope is None:
@@ -283,6 +317,7 @@ def mark_session_cancelled(workspace: Path, session_id: str) -> None:
             if isinstance(meta, dict) and meta.get("status") == "completed":
                 meta["status"] = "cancelled"
                 meta["error"] = "cancelled"
+                meta["revision"] = int(meta.get("revision", 0)) + 1
                 meta["updated_at"] = time.time()
                 data = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 session_io.atomic_write_bytes(scope / f"{session_id}.meta.json", data)
@@ -294,9 +329,35 @@ def run_agent(task: str, config: Config, *, session_id: str | None = None, **kwa
     """Drop-in for ``agent_loop.run_agent`` that records a resumable session."""
     resume = RESUME.get()
     history = [dict(item) for item in resume.history] if resume else None
-    if not session_store.enabled():
+    if not session_store.enabled() and resume is None:
         return agent_loop.run_agent(task, config, history=history, **kwargs)
     recorder = SessionRecorder(config, task, session_id, resume)
+    scope = session_store.scope_directory(config.workspace, create=True)
+    if scope is None:
+        raise agent_loop.AgentLoopError("private session storage is unavailable")
+    try:
+        with session_lease.acquire(scope, recorder.session_id):
+            if resume is not None:
+                _validate_current_resume(config.workspace, resume, scope)
+            elif session_store.load_meta(config.workspace, recorder.session_id) is not None:
+                raise agent_loop.AgentLoopError("session ID is already in use")
+            return _run_recorded(recorder, task, config, history, kwargs)
+    except BlockingIOError:
+        raise agent_loop.AgentLoopError("session is active in another process") from None
+
+
+def _validate_current_resume(workspace: Path, resume: ResumeRequest, scope: Path) -> None:
+    sid = str(resume.meta["session_id"])
+    with session_io.advisory_lock(session_gc.scope_lock_path(scope)):
+        meta = session_store.load_meta(workspace, sid)
+        messages = session_store.load_messages(workspace, sid)
+        if meta != dict(resume.meta) or not messages or session_store.sanitize_history_for_resume(messages) != list(resume.history):
+            raise agent_loop.AgentLoopError("session changed since resume preparation; load it again")
+        if meta.get("pending_effect") or meta.get("contract_bound") or (meta.get("status") == "running" and not meta.get("checkpoint_version")):
+            raise agent_loop.AgentLoopError("session cannot be resumed before recovery or with a prior contract")
+
+
+def _run_recorded(recorder: SessionRecorder, task: str, config: Config, history, kwargs) -> dict:
     recorder.start()
     try:
         result = agent_loop.run_agent(task, config, recorder=recorder, history=history, **kwargs)
@@ -305,7 +366,21 @@ def run_agent(task: str, config: Config, *, session_id: str | None = None, **kwa
         with suppress(AttributeError, TypeError):
             setattr(error, "session_id", recorder.session_id)
         raise
-    recorder.finish(result=result)
+    _finish_success(recorder, result)
     result["session_id"] = recorder.session_id
     result["context_health"] = session_trace.context_health(recorder.meta_snapshot(), recorder.snapshot())["status"]
     return result
+
+
+def _finish_success(recorder: SessionRecorder, result: dict) -> None:
+    """Keep known mutation evidence visible even when terminal persistence fails."""
+    try:
+        recorder.finish(result=result)
+    except agent_loop.AgentLoopError as failure:
+        records = records_from_result(result)
+        error = MutationOutcomeError(mutation_failure_message(records, failure), tuple(records)) if records else failure
+        error.session_id = recorder.session_id
+        error.progress = result
+        if error is failure:
+            raise
+        raise error from None

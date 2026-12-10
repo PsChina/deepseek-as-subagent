@@ -5,13 +5,14 @@ Each session is stored under ``~/.deepseek-mcp/sessions/<workspace-scope>/``:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 from contextlib import suppress
 from pathlib import Path
 
-from . import session_gc, session_io
+from . import session_gc, session_io, session_lease
 
 SESSIONS_DIRECTORY: Path | None = None  # tests override; default is under HOME
 MAX_SESSIONS_PER_WORKSPACE = session_gc.MAX_SESSIONS_PER_WORKSPACE
@@ -23,9 +24,11 @@ _enabled = False
 
 
 def enable() -> None:
-    """Turn recording on for this process (never on Windows: no private-path proof)."""
+    """Turn recording on; Windows requires a confidential local storage root."""
     global _enabled
-    _enabled = os.name != "nt" and os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
+    _enabled = os.getenv("DEEPSEEK_SESSIONS", "on") != "off"
+    # Do not create directories during startup or read-only queries.
+    # A first recording must prove the storage root is safe before work starts.
 
 
 def disable() -> None:
@@ -62,6 +65,11 @@ def _encode_json(document: object) -> bytes:
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def messages_digest(messages: list[dict]) -> str:
+    """Canonical transcript identity, independent of file compression."""
+    return hashlib.sha256(_encode_json(messages)).hexdigest()
+
+
 def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
     """Copy messages, shortening oversized text so one huge tool output cannot bloat disk."""
     truncated = False
@@ -79,7 +87,7 @@ def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
 
 def save(
     workspace: Path, meta: dict, messages: list[dict] | None = None,
-    *, active_ids: set[str] | None = None,
+    *, active_ids: set[str] | None = None, maintenance: bool = True,
 ) -> None:
     """Persist metadata, and the conversation when given. Raises OSError/ValueError on failure."""
     session_id = meta.get("session_id")
@@ -91,16 +99,63 @@ def save(
     live = set(active_ids or set()) | {session_id}
     auto_del = session_gc.auto_delete_enabled()
     with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
-        if messages is not None:
-            session_io.atomic_write_bytes(directory / f"{session_id}.messages.json", _encode_json(messages))
+        _publish_snapshot(directory, session_id, meta, messages, load_meta(workspace, session_id))
+        if maintenance:
+            session_gc.enforce_workspace_limits(
+                directory, live, max_sessions=MAX_SESSIONS_PER_WORKSPACE, allow_delete=auto_del, _locked=True,
+            )
+    if maintenance:
+        session_gc.run_global_gc(sessions_root(), None, live, force=False, allow_delete=auto_del)
+
+
+def _publish_snapshot(directory: Path, session_id: str, meta: dict,
+                      messages: list[dict] | None, prior: dict | None) -> None:
+    meta["revision"] = int((prior or {}).get("revision", 0)) + 1
+    if messages is not None:
+        if prior is not None and not prior.get("messages_sha256"):
+            previous = _read_matching_messages(directory, session_id, prior)
+            if previous is not None:
+                prior["messages_sha256"] = hashlib.sha256(_encode_json(previous)).hexdigest()
+                session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(prior))
+        _stage_messages(directory, session_id, meta, messages, prior)
+    elif prior is not None:
+        meta["messages_sha256"] = prior.get("messages_sha256")
+    session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(meta))
+    if messages is not None:
+        # The metadata commit is the publication point. The prior snapshot
+        # remains available on every crash before it, even after hot replace.
+        for suffix in (".messages.prev.json", ".messages.json.gz"):
             with suppress(OSError):
-                (directory / f"{session_id}.messages.json.gz").unlink()
-            meta["archived"] = False
-        session_io.atomic_write_bytes(directory / f"{session_id}.meta.json", _encode_json(meta))
-        session_gc.enforce_workspace_limits(
-            directory, live, max_sessions=MAX_SESSIONS_PER_WORKSPACE, allow_delete=auto_del, _locked=True,
-        )
-    session_gc.run_global_gc(sessions_root(), None, live, force=False, allow_delete=auto_del)
+                (directory / f"{session_id}{suffix}").unlink()
+
+
+def _stage_messages(directory: Path, sid: str, meta: dict, messages: list[dict], prior: dict | None) -> None:
+    encoded = _encode_json(messages)
+    if len(encoded) > MAX_STORED_FILE_BYTES:
+        raise ValueError("session transcript exceeds storage limit")
+    digest = hashlib.sha256(encoded).hexdigest()
+    hot = directory / f"{sid}.messages.json"
+    existing = session_io.read_private_bytes(hot, MAX_STORED_FILE_BYTES)
+    if existing != encoded:
+        _preserve_committed_messages(directory, sid, prior, existing, digest)
+        session_io.atomic_write_bytes(hot, encoded)
+    meta["messages_sha256"] = digest
+    meta["archived"] = False
+
+
+def _preserve_committed_messages(directory: Path, sid: str, prior: dict | None,
+                                 hot: bytes | None, new_digest: str) -> None:
+    if prior is None or prior.get("messages_sha256") == new_digest:
+        return
+    # The ordinary hot-file path needs no JSON parse or second serialization.
+    if hot is not None and hashlib.sha256(hot).hexdigest() == prior.get("messages_sha256"):
+        previous = hot
+    else:
+        old = _read_matching_messages(directory, sid, prior)
+        if old is None:
+            return
+        previous = _encode_json(old)
+    session_io.atomic_write_bytes(directory / f"{sid}.messages.prev.json", previous)
 
 
 def load_meta(workspace: Path, session_id: str) -> dict | None:
@@ -121,10 +176,38 @@ def load_messages(workspace: Path, session_id: str) -> list[dict] | None:
     directory = scope_directory(workspace, create=False)
     if directory is None:
         return None
-    value = session_io.read_private_json(directory / f"{session_id}.messages.json", MAX_STORED_FILE_BYTES)
-    if value is None:
-        value = session_io.read_private_gzip_json(directory / f"{session_id}.messages.json.gz", MAX_STORED_FILE_BYTES)
-    return value if isinstance(value, list) else None
+    meta = load_meta(workspace, session_id)
+    return _read_matching_messages(directory, session_id, meta) if meta is not None else None
+
+
+def _read_matching_messages(directory: Path, sid: str, meta: dict) -> list[dict] | None:
+    digest = meta.get("messages_sha256")
+    for suffix in (".messages.json", ".messages.json.gz", ".messages.prev.json"):
+        path = directory / f"{sid}{suffix}"
+        if suffix.endswith(".gz"):
+            value = session_io.read_private_gzip_json(path, MAX_STORED_FILE_BYTES)
+        else:
+            value = session_io.read_private_json(path, MAX_STORED_FILE_BYTES)
+        if not isinstance(value, list):
+            continue
+        if digest is None or hashlib.sha256(_encode_json(value)).hexdigest() == digest:
+            return value
+    return None
+
+
+def load_snapshot(workspace: Path, session_id: str) -> tuple[dict | None, list[dict] | None, bool]:
+    """Read metadata and transcript under the same scope lock."""
+    if not valid_id(session_id):
+        return None, None, False
+    directory = scope_directory(workspace, create=False)
+    if directory is None:
+        return None, None, False
+    with session_io.advisory_lock(session_gc.scope_lock_path(directory)):
+        meta = load_meta(workspace, session_id)
+        if meta is None:
+            return None, None, False
+        busy = session_lease.is_busy(directory, session_id)
+        return meta, load_messages(workspace, session_id), busy
 
 
 def _read_valid_meta_entry(path: Path) -> tuple[float, dict] | None:

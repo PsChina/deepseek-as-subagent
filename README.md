@@ -468,7 +468,21 @@ Claude Code: `./uninstall.sh`. Codex: `bash adapters/codex/uninstall.sh`.
 Each uninstaller removes only its owned host registration. Neither deletes your
 projects, DeepSeek config/API key, logs, or account.
 
-## TODO
+## Session durability (implementation under review)
+
+The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Recoverable pending sessions are protected from automatic retention deletion and host-sync deletion. Ordinary delegation is blocked when its journal cleanup would remove matching evidence; reconcile first. Explicit deletion or acknowledgement remains an intentional operator action. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Host-deletion sync remains POSIX-only.
+
+See [SQLite evaluation and recovery design](docs/session-consistency-evaluation.md). Native locks and the existing file format are preferred for the current production path; the SQLite experiment is not a transcript backend. Recovery is explicit continuation with a new task budget, not automatic exact-once resumption of arbitrary Bash commands.
+
+### Upgrade and recovery procedure
+
+1. Stop all older DeepSeek MCP server processes before upgrading. Mixed old/new writers do not share the new per-session lease protocol.
+2. Back up the private sessions directory. Completed legacy JSON and gzip sessions remain readable and are upgraded on the next successful save. Interrupted legacy sessions without a durable checkpoint are not automatically resumable.
+3. On Windows, use a local NTFS volume and keep the session root private; unsafe ACLs, reparse points or unsupported volumes are rejected. To continue without recording, explicitly set `DEEPSEEK_SESSIONS=off` (no crash recovery for unrecorded runs).
+4. After a crash, inspect `get_deepseek_session` and `get_deepseek_recovery`. If a pending effect exists, reconcile the exact revision before resuming. An external review attestation is not a machine proof; never replay arbitrary Bash effects automatically.
+5. Checkpoints are bounded full snapshots at effect boundaries and after tool results. Identical checkpoints are skipped; one prior committed transcript is retained during publication. Automatic recovery never restarts a crashed process or reuses its old resource budget.
+
+## TODO (pending CI and platform acceptance)
 
 - [ ] **Windows session persistence:** reuse secure Windows file I/O and validate owner-only ACLs.
 - [ ] **Cross-process session consistency:** evaluate SQLite for shared session state, leases, and revision checks to prevent stale resumes and deletion of active sessions.

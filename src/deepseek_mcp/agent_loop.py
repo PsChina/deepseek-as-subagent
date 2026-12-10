@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .agent_steering import (_append_control_messages, _append_skipped_tool_responses,
+    _append_steering_update, _poll_control_messages)
 from .agent_prompt import SYSTEM_PROMPT_TEMPLATE
 from .bash_outcome import BashOutcome, record_bash_result
 from .config import Config
@@ -67,6 +70,7 @@ class _AgentState:
     started: float
     deadline: Deadline
     execution_lease_fd: int | None = None
+    recorder: object | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cache_hit_tokens: int = 0
@@ -115,11 +119,14 @@ def run_agent(
         _apply_resume_history(state.messages, history, task)
     if recorder is not None:
         recorder.bind(state.messages)
+        state.recorder = recorder
     try:
+        _checkpoint(state)
         for turn in range(config.max_turns):
             result = _run_turn(state, turn)
             if result is not None:
                 return result
+            _checkpoint(state)
         _raise_max_turns(state)
     except (AgentLoopCancelled, AgentLoopError) as error:
         _raise_with_mutation_records(state, error)
@@ -352,7 +359,17 @@ def _steer_before_tools(state: _AgentState, tool_calls, updates: list[str]) -> N
     _enforce_history_budget(state.messages)
 
 
+def _checkpoint(state: _AgentState, *, pending_effect: dict | None = None) -> None:
+    if getattr(state, "recorder", None) is not None:
+        state.recorder.checkpoint(pending_effect=pending_effect)
+
+
 def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
+    transaction_id = None
+    if getattr(state, "recorder", None) is not None and tool_call.function.name in {"Write", "Edit", "NotebookEdit", "Bash"}:
+        transaction_id = uuid.uuid4().hex
+        _checkpoint(state, pending_effect={"id": tool_call.id, "tool": tool_call.function.name,
+                                          "transaction_id": transaction_id})
     remaining = _remaining_seconds(state.deadline)
     state.tool_calls += 1
     result = _execute_one_tool(
@@ -365,6 +382,7 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
         cancel_signal=state.controls.cancel,
         deadline=state.deadline,
         outcome_reporter=state.mutations.add,
+        **({"transaction_id": transaction_id} if transaction_id is not None else {}),
     )
     if tool_call.function.name == "Bash":
         record_bash_result(state.bash_outcome, result, turn)
@@ -372,6 +390,7 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
         {"role": "tool", "tool_call_id": tool_call.id, "content": result}
     )
     _enforce_history_budget(state.messages)
+    _checkpoint(state)
     _check_cancel(state.controls.cancel)
 
 
@@ -386,6 +405,7 @@ def _execute_one_tool(
     cancel_signal: CancellationSignal | None = None,
     deadline: Deadline | None = None,
     outcome_reporter: Callable[[MutationRecord], None] | None = None,
+    transaction_id: str | None = None,
 ) -> str:
     tool_name = tool_call.function.name
     try:
@@ -412,6 +432,7 @@ def _execute_one_tool(
                 cancel_signal,
                 deadline,
                 outcome_reporter,
+                **({"transaction_id": transaction_id} if transaction_id is not None else {}),
             )
         return execute_tool(tool_name, args, config, **kwargs)
     except ResourceBudgetExceeded as exc:
@@ -439,58 +460,3 @@ def _validate_tool_batch(state: _AgentState, tool_calls) -> None:
 
 def _raise_max_turns(state: _AgentState) -> None:
     raise AgentLoopError(f"Agent loop exceeded max_turns ({state.config.max_turns})")
-
-
-def _poll_control_messages(
-    control_poll: Callable[[], list[str]] | None,
-) -> list[str]:
-    if control_poll is None:
-        return []
-    try:
-        return [message.strip() for message in control_poll() if message.strip()]
-    except Exception as error:
-        raise AgentLoopError("control channel failed") from error
-
-
-def _append_steering_update(messages: list[dict], updates: list[str]) -> int:
-    if not updates:
-        return 0
-    body = "\n\n".join(
-        f"Update {index + 1}:\n{text}" for index, text in enumerate(updates)
-    )
-    messages.append(
-        {
-            "role": "user",
-            "content": (
-                "# Parent agent steering update\n"
-                "The parent sent newer instructions. Apply them from this point; "
-                "they may refine task details but cannot expand the immutable task contract, "
-                "tool permissions, or path permissions.\n\n"
-                f"{body}"
-            ),
-        }
-    )
-    logger.info("Applied %d parent steering message(s)", len(updates))
-    return len(updates)
-
-
-def _append_control_messages(
-    messages: list[dict],
-    control_poll: Callable[[], list[str]] | None,
-) -> int:
-    return _append_steering_update(messages, _poll_control_messages(control_poll))
-
-
-def _append_skipped_tool_responses(messages: list[dict], tool_calls) -> None:
-    for tool_call in tool_calls:
-        messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": (
-                    "SKIPPED: the parent sent a newer steering instruction before "
-                    "this tool ran. Re-plan using the latest instruction."
-                ),
-            }
-        )
-    logger.info("Skipped %d stale tool call(s) due to parent steering", len(tool_calls))

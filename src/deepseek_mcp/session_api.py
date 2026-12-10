@@ -9,7 +9,7 @@ from typing import Literal
 from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
-from . import session_gc, session_store
+from . import session_gc, session_store, session_recovery, session_lease
 from .model_selection import ModelChoice
 from .session_runner import (
     ORIGIN,
@@ -35,11 +35,14 @@ _READ_ONLY = ToolAnnotations(
 _DESTRUCTIVE_LOCAL = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False,
 )
+_RECOVERY_WRITE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False,
+)
 _LISTED_FIELDS = (
     "session_id", "status", "conversation_id", "label", "client_name", "host_kind",
     "capability", "model_choice", "runs", "turns", "tool_calls", "tokens",
     "prompt_tokens", "cache_hit_tokens", "archived", "created_at",
-    "updated_at", "first_task", "last_task", "error", "contract_bound",
+    "updated_at", "first_task", "last_task", "error", "contract_bound", "revision", "pending_effect",
 )
 
 
@@ -102,7 +105,7 @@ def _load_session(workspace: Path, session_id: str) -> tuple[dict | None, list[d
     recorder = active_recorder(session_id)
     if recorder is not None:
         return recorder.meta_snapshot(), recorder.snapshot(), True
-    return session_store.load_meta(workspace, session_id), session_store.load_messages(workspace, session_id), False
+    return session_store.load_snapshot(workspace, session_id)
 
 
 def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, expected_cap: str) -> str | None:
@@ -110,6 +113,10 @@ def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, 
         return "session is still running; wait for it to finish (or cancel it) before resuming"
     if meta is None:
         return "unknown session id for this workspace"
+    if meta.get("pending_effect"):
+        return "an interrupted side effect requires reconciliation; inspect get_deepseek_recovery and call reconcile_deepseek_session with the current revision"
+    if meta.get("status") == "running" and not meta.get("checkpoint_version"):
+        return "legacy interrupted session has no durable checkpoint; inspect the workspace before starting a new delegation"
     if meta.get("contract_bound"):
         return "contract-bound sessions cannot be resumed; start a new contract delegation instead"
     cap = meta.get("capability")
@@ -121,9 +128,9 @@ def _resume_problem(meta: dict | None, messages: list[dict] | None, live: bool, 
     return None if messages else "no stored conversation (the run was interrupted before it was saved)"
 
 
-def _list_entry(meta: dict, conversation_id: str) -> dict:
+def _list_entry(meta: dict, conversation_id: str, live_ids: set[str] | None = None) -> dict:
     summary = {key: meta.get(key) for key in _LISTED_FIELDS}
-    summary["status"] = _disk_status(meta)
+    summary["status"] = "running" if live_ids and meta.get("session_id") in live_ids else _disk_status(meta)
     summary["ownership"] = compute_ownership(meta, conversation_id, SERVER_INSTANCE_ID)
     summary["context_health"] = context_health(meta)["status"]
     summary["files_read"] = list(meta.get("files_read") or [])[:10]
@@ -138,8 +145,8 @@ def _filter_by_label(listed: list[dict], label: str) -> list[dict]:
     return [m for m in listed if needle in str(m.get("label") or "").lower()]
 
 
-def _partition_entries(filtered: list[dict], caller_conv: str) -> tuple[list[dict], list[dict]]:
-    entries = [_list_entry(meta, caller_conv) for meta in filtered]
+def _partition_entries(filtered: list[dict], caller_conv: str, live_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
+    entries = [_list_entry(meta, caller_conv, live_ids) for meta in filtered]
     mine = [e for e in entries if e["ownership"] != "other_conversation"]
     others = [e for e in entries if e["ownership"] == "other_conversation"]
     return mine, others
@@ -147,12 +154,13 @@ def _partition_entries(filtered: list[dict], caller_conv: str) -> tuple[list[dic
 
 def _build_list_payload(
     listed: list[dict], caller_conv: str, label: str, limit: int, include_other: bool, storage: dict,
+    live_ids: set[str] | None = None,
 ) -> dict:
     filtered = _filter_by_label(listed, label)
-    mine, others = _partition_entries(filtered, caller_conv)
+    mine, others = _partition_entries(filtered, caller_conv, live_ids)
     cap = min(max(limit, 1), 100)
     selected = (mine + others)[:cap] if include_other else mine[:cap]
-    live = [m["session_id"] for m in filtered if active_recorder(str(m.get("session_id"))) is not None]
+    live = [m["session_id"] for m in filtered if (live_ids and m["session_id"] in live_ids) or active_recorder(str(m.get("session_id"))) is not None]
     payload: dict = {
         "ok": True, "recording": session_store.enabled(), "server_instance_id": SERVER_INSTANCE_ID,
         "count": len(selected), "other_conversations_count": len(others),
@@ -172,9 +180,13 @@ def _list_sessions(limit: int, conversation_id: str, label: str, include_other: 
     try:
         listed = session_store.list_meta(workspace, 0)
         storage = session_store.workspace_storage_stats(workspace)
+        scope = session_store.scope_directory(workspace, create=False)
+        live_ids = active_session_ids()
+        if scope is not None:
+            live_ids |= {str(m['session_id']) for m in listed if m.get('status') == 'running' and session_lease.is_busy(scope, str(m['session_id']))}
     except OSError as error:
         return _json({"ok": False, "error": f"sessions unavailable ({type(error).__name__})"})
-    return _json(_build_list_payload(listed, caller_conv, label, limit, include_other, storage))
+    return _json(_build_list_payload(listed, caller_conv, label, limit, include_other, storage, live_ids))
 
 
 def _get_session(
@@ -383,8 +395,12 @@ def _execute_delete(
     if scope is None:
         return _json({"ok": True, "dry_run": dry_run, "deleted_count": 0, "freed_bytes": 0, "deleted_ids": [], "skipped_live": []})
     live_ids = active_session_ids()
+    listed = session_store.list_meta(workspace, 0)
+    ages = {str(m['session_id']): float(m.get('updated_at') or 0) for m in listed}
     targets = _select_delete_targets(workspace, id_set, conv, needle, cutoff, archived_only, live_ids, caller_conv, allow_cross)
-    res = session_gc.delete_sessions(scope, targets, live_ids, dry_run=dry_run)
+    revisions = {str(m["session_id"]): m.get("revision", 0) for m in listed}
+    res = session_gc.delete_sessions(scope, targets, live_ids, dry_run=dry_run,
+                                     expected_ages=ages, expected_revisions=revisions)
     return _json({"ok": True, "dry_run": dry_run, "deleted_count": len(res["deleted_ids"]), **res})  # type: ignore[arg-type]
 
 
@@ -427,3 +443,23 @@ def register_session_tools(mcp, delegate, coding_profile, readonly_profile, codi
     ) -> str:
         """Explicitly delete stored DeepSeek sessions matching at least one filter (supports dry_run)."""
         return _delete_sessions(session_ids, conversation_id, label, older_than_days, archived_only, dry_run, allow_cross_conversation)
+    _register_recovery_tool(mcp)
+
+
+def _register_recovery_tool(mcp) -> None:
+    @mcp.tool(annotations=_RECOVERY_WRITE)
+    def reconcile_deepseek_session(
+        session_id: str, expected_revision: int, conversation_id: str = "",
+        allow_cross_conversation: bool = False, independent_host_review: bool = False,
+    ) -> str:
+        """Reconcile an interrupted effect without executing it. Host review is an explicit attestation, not proof."""
+        caller, error = _effective_caller_conversation(conversation_id, allow_cross_conversation)
+        if error:
+            return _json({"ok": False, "error": error})
+        try:
+            return _json(session_recovery.recover(
+                load_recovery_config(), session_id, expected_revision, caller,
+                allow_cross_conversation, SERVER_INSTANCE_ID, independent_host_review,
+            ))
+        except (OSError, RuntimeError, ValueError) as failure:
+            return _json({"ok": False, "error": str(failure)})

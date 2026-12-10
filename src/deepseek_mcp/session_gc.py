@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import time
 from contextlib import nullcontext, suppress
 from pathlib import Path
 
-from . import session_io
+from . import session_io, session_lease
 
 logger = logging.getLogger(__name__)
 MAX_SESSIONS_PER_WORKSPACE = 100
@@ -54,8 +55,8 @@ def scope_lock_path(directory: Path) -> Path:
     return directory.parent / f".{directory.name}.lock"
 
 
-def _session_files(directory: Path, sid: str) -> tuple[Path, Path, Path]:
-    return directory / f"{sid}.meta.json", directory / f"{sid}.messages.json", directory / f"{sid}.messages.json.gz"
+def _session_files(directory: Path, sid: str) -> tuple[Path, Path, Path, Path]:
+    return directory / f"{sid}.meta.json", directory / f"{sid}.messages.json", directory / f"{sid}.messages.json.gz", directory / f"{sid}.messages.prev.json"
 
 
 def _session_entry(directory: Path, meta_path: Path) -> dict | None:
@@ -72,11 +73,12 @@ def _session_entry(directory: Path, meta_path: Path) -> dict | None:
     except (OSError, TypeError, ValueError):
         return None
     has_hot = session_io.is_owned_regular(hot_path)
-    for extra in (hot_path, gz_path):
+    for extra in (hot_path, gz_path, directory / f"{sid}.messages.prev.json"):
         if session_io.is_owned_regular(extra):
             with suppress(OSError):
                 size += extra.stat().st_size
-    return {"directory": directory, "sid": sid, "age": age_ts, "size": size, "has_hot": has_hot}
+    return {"directory": directory, "sid": sid, "age": age_ts, "size": size, "has_hot": has_hot, "revision": meta.get("revision", 0),
+            "recovery_pending": bool(meta.get("pending_effect")) and not meta.get("contract_bound") }
 
 
 def _scan_workspace(directory: Path, active_ids: set[str]) -> tuple[list[dict], int, int]:
@@ -86,7 +88,7 @@ def _scan_workspace(directory: Path, active_ids: set[str]) -> tuple[list[dict], 
         entry = _session_entry(directory, meta_path)
         if entry is None:
             continue
-        if entry["sid"] in active_ids:
+        if entry["sid"] in active_ids or entry["recovery_pending"] or session_lease.is_busy(directory, entry["sid"]):
             active_count += 1
             active_bytes += entry["size"]
         else:
@@ -108,6 +110,7 @@ def _mark_meta_archived(meta_path: Path) -> None:
         meta = session_io.read_private_json(meta_path, session_io.MAX_META_BYTES)
         if isinstance(meta, dict):
             meta["archived"] = True
+            meta["revision"] = int(meta.get("revision", 0)) + 1
             data = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             session_io.atomic_write_bytes(meta_path, data)
     except (OSError, ValueError) as error:
@@ -115,7 +118,7 @@ def _mark_meta_archived(meta_path: Path) -> None:
 
 
 def _compress_session_locked(directory: Path, sid: str) -> bool:
-    meta_path, hot_path, gz_path = _session_files(directory, sid)
+    meta_path, hot_path, gz_path, previous = _session_files(directory, sid)
     if not session_io.is_owned_regular(hot_path):
         return False
     try:
@@ -123,12 +126,21 @@ def _compress_session_locked(directory: Path, sid: str) -> bool:
         raw = session_io.read_private_bytes(hot_path, session_io.MAX_MESSAGES_BYTES)
         if raw is None:
             return False
+        meta = session_io.read_private_json(meta_path, session_io.MAX_META_BYTES)
+        if not isinstance(meta, dict):
+            return False
+        digest = meta.get("messages_sha256")
+        if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+            # Hot data may be uncommitted after a crash. Preserve the backup.
+            return False
         session_io.atomic_write_bytes(gz_path, gzip.compress(raw, compresslevel=6))
         if not _same_hot_file(hot_path, before):
             with suppress(OSError):
                 gz_path.unlink()
             return False
         hot_path.unlink()
+        with suppress(OSError):
+            previous.unlink()
     except (OSError, ValueError):
         return False
     _mark_meta_archived(meta_path)
@@ -138,12 +150,38 @@ def _compress_session_locked(directory: Path, sid: str) -> bool:
 def _compress_session(directory: Path, sid: str, *, _locked: bool = False) -> bool:
     ctx = nullcontext() if _locked else session_io.advisory_lock(scope_lock_path(directory))
     with ctx:
-        return _compress_session_locked(directory, sid)
+        try:
+            with session_lease.acquire(directory, sid):
+                return _compress_session_locked(directory, sid)
+        except OSError:
+            return False
 
 
-def _delete_session(directory: Path, sid: str) -> None:
-    for path in _session_files(directory, sid):
-        with suppress(OSError):
+def _delete_session(directory: Path, sid: str, *, expected_age: float | None = None,
+                    expected_revision: int | None = None, dry_run: bool = False,
+                    preserve_recovery: bool = True) -> bool:
+    try:
+        with session_lease.acquire(directory, sid):
+            entry = _session_entry(directory, directory / f"{sid}.meta.json")
+            if not _matches_snapshot(entry, expected_age, expected_revision):
+                return False
+            if preserve_recovery and entry["recovery_pending"]:
+                return False
+            if not dry_run:
+                _unlink_session_files(directory, sid)
+            return True
+    except OSError:
+        return False
+
+
+def _matches_snapshot(entry: dict | None, age: float | None, revision: int | None) -> bool:
+    return (entry is not None and (age is None or entry["age"] == age)
+            and (revision is None or entry["revision"] == revision))
+
+
+def _unlink_session_files(directory: Path, sid: str) -> None:
+    for path in reversed(_session_files(directory, sid)):
+        with suppress(FileNotFoundError):
             path.unlink()
 
 
@@ -163,6 +201,9 @@ def _compress_entry(entry: dict, *, _locked: bool = False) -> bool:
     refreshed = _session_entry(entry["directory"], entry["directory"] / f"{entry['sid']}.meta.json")
     entry["has_hot"] = False
     entry["size"] = refreshed["size"] if refreshed else entry["size"]
+    # Do not substitute a concurrently refreshed revision for the selected one.
+    # Only a single archival increment is eligible for the subsequent eviction.
+    entry["revision"] += 1
     return True
 
 
@@ -170,9 +211,13 @@ def _evict_overflow_count(entries: list[dict], keep_count: int) -> tuple[list[di
     if len(entries) <= keep_count:
         return entries, 0
     drop = len(entries) - keep_count
-    for entry in entries[:drop]:
-        _delete_session(entry["directory"], entry["sid"])
-    return entries[drop:], drop
+    kept, deleted = [], 0
+    for entry in entries:
+        if deleted < drop and _delete_session(entry["directory"], entry["sid"], expected_age=entry["age"], expected_revision=entry["revision"]):
+            deleted += 1
+        else:
+            kept.append(entry)
+    return kept, deleted
 
 
 def _compress_to_budget(entries: list[dict], total: int, max_bytes: int, _locked: bool) -> tuple[int, int]:
@@ -194,9 +239,10 @@ def _delete_to_budget(entries: list[dict], total: int, max_bytes: int, _locked: 
             return deleted
         ctx = nullcontext() if _locked else session_io.advisory_lock(scope_lock_path(entry["directory"]))
         with ctx:
-            _delete_session(entry["directory"], entry["sid"])
-        total -= entry["size"]
-        deleted += 1
+            removed = _delete_session(entry["directory"], entry["sid"], expected_age=entry["age"], expected_revision=entry["revision"])
+        if removed:
+            total -= entry["size"]
+            deleted += 1
     return deleted
 
 
@@ -228,8 +274,10 @@ def _enforce_workspace_limits_locked(
     for entry in scanned:
         age = clock - entry["age"]
         if ttl > 0 and age > ttl:
-            _delete_session(directory, entry["sid"])
-            deleted += 1
+            if _delete_session(directory, entry["sid"], expected_age=entry["age"], expected_revision=entry["revision"]):
+                deleted += 1
+            else:
+                kept.append(entry)
         else:
             if age > warm and _compress_entry(entry, _locked=True):
                 archived += 1
@@ -276,39 +324,41 @@ def _unique_valid_sids(sids: list[str]) -> list[str]:
     return unique
 
 
-def _rmdir_if_empty(directory: Path) -> bool:
-    with suppress(OSError):
-        if next(directory.iterdir(), None) is None:
-            directory.rmdir()
-            return True
-    return False
-
-
 def _delete_valid_targets(
     directory: Path, sids: list[str], active_ids: set[str], dry_run: bool,
+    expected_ages: dict[str, float] | None = None, preserve_recovery: bool = False,
+    expected_revisions: dict[str, int] | None = None,
 ) -> dict[str, object]:
     skipped_live, deleted_ids, freed = [], [], 0
     for sid in _unique_valid_sids(sids):
         if sid in active_ids:
             skipped_live.append(sid)
         elif session_io.is_owned_regular(directory / f"{sid}.meta.json"):
-            freed += _session_byte_size(directory, sid)
-            if not dry_run:
-                _delete_session(directory, sid)
-            deleted_ids.append(sid)
-    if not dry_run and deleted_ids:
-        _rmdir_if_empty(directory)
+            size = _session_byte_size(directory, sid)
+            if expected_ages is not None and sid not in expected_ages:
+                skipped_live.append(sid)
+                continue
+            expected = expected_ages.get(sid) if expected_ages is not None else None
+            revision = expected_revisions.get(sid, -1) if expected_revisions is not None else None
+            if _delete_session(directory, sid, expected_age=expected, expected_revision=revision,
+                               dry_run=dry_run, preserve_recovery=preserve_recovery):
+                freed += size
+                deleted_ids.append(sid)
+            else:
+                skipped_live.append(sid)
     return {"deleted_ids": deleted_ids, "skipped_live": skipped_live, "freed_bytes": freed}
 
 
 def delete_sessions(
     directory: Path, sids: list[str], active_ids: set[str], *, dry_run: bool = False,
+    expected_ages: dict[str, float] | None = None, preserve_recovery: bool = False,
+    expected_revisions: dict[str, int] | None = None,
 ) -> dict[str, object]:
     """Explicitly delete stored sessions by ID, skipping any currently live run."""
     if not session_io.is_owned_dir(directory):
         return {"deleted_ids": [], "skipped_live": [], "freed_bytes": 0}
     with session_io.advisory_lock(scope_lock_path(directory)):
-        return _delete_valid_targets(directory, sids, active_ids, dry_run)
+        return _delete_valid_targets(directory, sids, active_ids, dry_run, expected_ages, preserve_recovery, expected_revisions)
 
 
 def prune_empty_transaction_dirs(transactions_root: Path, *, now: float | None = None) -> int:
@@ -336,8 +386,6 @@ def _collect_global_entries(
         res = enforce_workspace_limits(scope, active_ids, now=clock, allow_delete=delete_ok)
         summary["archived"] += res["archived"]
         summary["deleted"] += res["deleted"]
-        if _rmdir_if_empty(scope):
-            continue
         scanned, _active_count, scope_active_bytes = _scan_workspace(scope, active_ids)
         all_entries.extend(scanned)
         active_bytes += scope_active_bytes
@@ -361,8 +409,6 @@ def run_global_gc(
     """Enforce global byte budget (compressing always; deleting only when opted in)."""
     if not _claim_global_gc_slot(force):
         return {"skipped": True}
-    if os.name == "nt":
-        return {"archived": 0, "deleted": 0, "tx_dirs_removed": 0}
     clock = time.time() if now is None else now
     delete_ok = auto_delete_enabled() if allow_delete is None else allow_delete
     summary = {"archived": 0, "deleted": 0, "tx_dirs_removed": 0}
@@ -380,9 +426,6 @@ def run_global_gc(
 
 
 def start_background_startup_gc(sessions_root: Path, transactions_root: Path, active_ids_fn) -> None:
-    if os.name == "nt":
-        return
-
     def _worker() -> None:
         from . import session_host_sync
         try:

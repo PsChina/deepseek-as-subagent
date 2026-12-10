@@ -665,6 +665,7 @@ server._record_usage(1, {
             "resume_deepseek": (False, True, False, True),
             "resume_deepseek_readonly": (True, False, False, True),
             "delete_deepseek_sessions": (False, True, True, False),
+            "reconcile_deepseek_session": (False, True, False, False),
             "delegate_to_deepseek_with_contract": (False, True, False, True),
             "delegate_to_deepseek_readonly_with_contract": (True, False, False, True),
             "start_deepseek_with_contract": (False, True, False, True),
