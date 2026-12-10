@@ -12,7 +12,7 @@ import urllib.parse
 from contextlib import closing
 from pathlib import Path
 
-from . import session_io
+from . import session_io, windows_host_evidence
 
 logger = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -169,7 +169,7 @@ def _sidecars_safe(db: Path) -> bool:
             continue
         except OSError:
             return False
-        if not session_io.is_owned_regular(sidecar):
+        if not windows_host_evidence.host_regular(sidecar):
             return False
     return True
 
@@ -208,7 +208,7 @@ def _fetch_codex_thread_ids(con: sqlite3.Connection, cids: list[str], found: set
 
 
 def _query_codex_db(db: Path, cids: list[str]) -> tuple[set[str], bool]:
-    if not session_io.is_owned_regular(db) or not _sidecars_safe(db):
+    if not windows_host_evidence.host_regular(db) or not _sidecars_safe(db):
         return set(), False
     found: set[str] = set()
     budget = [0]
@@ -229,7 +229,10 @@ def _query_codex_db(db: Path, cids: list[str]) -> tuple[set[str], bool]:
 
 
 def _codex_sqlite_ids(codex_dir: Path, cids: set[str]) -> tuple[set[str], bool]:
-    dbs = sorted(codex_dir.glob("state_*.sqlite")) if cids else []
+    try:
+        dbs = sorted(p for p in codex_dir.iterdir() if p.match("state_*.sqlite")) if cids else []
+    except OSError:
+        return set(), False
     if not dbs:
         return set(), True
     found, all_ok, cid_list = set(), True, sorted(cids)
@@ -247,7 +250,10 @@ def _scan_rollout_dir(folder: Path, needles: list[tuple[str, str, str]], found: 
         nonlocal scan_ok
         scan_ok = False
 
-    for _root, _dirs, files in os.walk(folder, onerror=_on_err, followlinks=False):
+    for root, dirs, files in os.walk(folder, onerror=_on_err, followlinks=False):
+        if os.name == "nt":
+            if not windows_host_evidence.safe_walk_dirs(Path(root), dirs):
+                scan_ok = False
         for name in files:
             for mid, prefix, cid in needles:
                 if cid not in found and (mid in name or name.startswith(prefix)):
@@ -265,9 +271,14 @@ def _codex_rollout_matches(codex_dir: Path, cids: set[str]) -> tuple[set[str], b
     scan_ok = True
     for name in ("sessions", "archived_sessions"):
         folder = codex_dir / name
-        if not folder.exists() and not folder.is_symlink():
+        try:
+            os.lstat(folder)
+        except FileNotFoundError:
             continue
-        if not session_io.is_owned_dir(folder):
+        except OSError:
+            scan_ok = False
+            continue
+        if not windows_host_evidence.host_directory(folder):
             scan_ok = False
             continue
         if not _scan_rollout_dir(folder, needles, found, len(cids)):
@@ -279,7 +290,7 @@ def probe_codex_batch(cids: set[str], codex_dir: Path) -> dict[str, str]:
     """Check Codex sqlite & rollout files fail-safely (symlinks/errors -> unknown)."""
     if not cids:
         return {}
-    if not session_io.is_owned_dir(codex_dir) or not session_io.is_owned_dir(codex_dir / "sessions"):
+    if not windows_host_evidence.host_directory(codex_dir) or not windows_host_evidence.host_directory(codex_dir / "sessions"):
         return {cid: "unknown" for cid in cids}
     found_db, sqlite_ok = _codex_sqlite_ids(codex_dir, cids)
     remaining = cids - found_db
@@ -290,7 +301,7 @@ def probe_codex_batch(cids: set[str], codex_dir: Path) -> dict[str, str]:
 
 
 def _list_claude_projects(projects: Path) -> tuple[list[Path], bool]:
-    if not session_io.is_owned_dir(projects):
+    if not windows_host_evidence.host_directory(projects):
         return [], False
     try:
         entries = list(projects.iterdir())
@@ -299,9 +310,10 @@ def _list_claude_projects(projects: Path) -> tuple[list[Path], bool]:
     proj_dirs: list[Path] = []
     scan_ok = True
     for entry in entries:
-        if entry.is_symlink() or (entry.is_dir() and not session_io.is_owned_dir(entry)):
+        kind = windows_host_evidence.project_entry(entry)
+        if kind == "unsafe":
             scan_ok = False
-        elif entry.is_dir():
+        elif kind == "directory":
             proj_dirs.append(entry)
     return proj_dirs, scan_ok
 
@@ -313,6 +325,7 @@ def _claude_cid_state(cid: str, proj_dirs: list[Path], scan_ok: bool) -> str:
             info = os.lstat(proj / f"{cid}.jsonl")
             if stat.S_ISREG(info.st_mode):
                 return "alive"
+            errored = True
         except FileNotFoundError:
             continue
         except OSError:
@@ -324,7 +337,7 @@ def probe_claude_batch(cids: set[str], claude_dir: Path) -> dict[str, str]:
     """Check Claude projects/*/<session>.jsonl fail-safely."""
     if not cids:
         return {}
-    if not session_io.is_owned_dir(claude_dir):
+    if not windows_host_evidence.host_directory(claude_dir):
         return {cid: "unknown" for cid in cids}
     proj_dirs, scan_ok = _list_claude_projects(claude_dir / "projects")
     if not scan_ok and not proj_dirs:
