@@ -482,11 +482,13 @@ See [SQLite evaluation and recovery design](docs/session-consistency-evaluation.
 4. After a crash, inspect `get_deepseek_session` and `get_deepseek_recovery`. If a pending effect exists, reconcile the exact revision before resuming. An external review attestation is not a machine proof; never replay arbitrary Bash effects automatically.
 5. Checkpoints are bounded full snapshots at effect boundaries and after tool results. Identical checkpoints are skipped; one prior committed transcript is retained during publication. Automatic recovery never restarts a crashed process or reuses its old resource budget.
 
-## TODO (pending CI and platform acceptance)
+## Completed session durability milestones
 
-- [ ] **Windows session persistence:** reuse secure Windows file I/O and validate owner-only ACLs.
-- [ ] **Cross-process session consistency:** evaluate SQLite for shared session state, leases, and revision checks to prevent stale resumes and deletion of active sessions.
-- [ ] **Incremental checkpoints and crash recovery:** persist safe execution checkpoints, reconcile mutation journals before resuming, and avoid replaying completed side effects.
+- [x] **Windows session persistence:** reuse secure Windows file I/O and validate owner-only ACLs.
+- [x] **Cross-process session consistency:** evaluate SQLite for shared session state, leases, and revision checks to prevent stale resumes and deletion of active sessions.
+- [x] **Incremental checkpoints and crash recovery:** persist safe execution checkpoints, reconcile mutation journals before resuming, and avoid replaying completed side effects.
+
+All nine OS/Python CI jobs passed on [the implementation commit](https://github.com/PsChina/deepseek-as-subagent/commit/ad78ad13fe6354f4b3f4d66409cf29ac5b448951); see [CI evidence](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48361645647) and the [design evaluation](docs/session-consistency-evaluation.md). The production backend retains native locks and JSON/gzip snapshots; SQLite remains experimental. Windows trusts the owner, SYSTEM and administrators; arbitrary Bash effects are not automatically replayed.
 
 ## License
 

@@ -428,11 +428,13 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 4. 崩溃后先查看 `get_deepseek_session` 和 `get_deepseek_recovery`。存在未决副作用时，使用精确版本号进行核对再续做。宿主独立核查不等于机器验证，不自动重放任意 Bash 副作用。
 5. 检查点是副作用执行前及工具返回后的有界完整快照，相同检查点不重复写盘，发布期间保留上一份已提交历史。恢复不重启已崩溃进程，也不继承其旧任务预算。
 
-## TODO（等待 CI 与平台验收）
+## 已完成的会话持久化里程碑
 
-- [ ] **Windows 会话持久化：** 复用现有安全文件 I/O，验证仅所有者可访问的 ACL 权限。
-- [ ] **跨进程会话一致性：** 评估 SQLite 共享状态、会话租约与版本校验，防止陈旧续做及误删活跃会话。
-- [ ] **增量检查点与崩溃恢复：** 持久化安全执行检查点，续做前核对事务日志，避免重复执行已完成的副作用操作。
+- [x] **Windows 会话持久化：** 复用现有安全文件 I/O，验证仅所有者可访问的 ACL 权限。
+- [x] **跨进程会话一致性：** 评估 SQLite 共享状态、会话租约与版本校验，防止陈旧续做及误删活跃会话。
+- [x] **增量检查点与崩溃恢复：** 持久化安全执行检查点，续做前核对事务日志，避免重复执行已完成的副作用操作。
+
+[实现版本](https://github.com/PsChina/deepseek-as-subagent/commit/ad78ad13fe6354f4b3f4d66409cf29ac5b448951) 的九组跨平台 CI 全部通过，详见 [CI 验收记录](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48361645647) 与 [设计评估](docs/session-consistency-evaluation.md)。生产环境保留原生文件锁与 JSON/gzip 快照；SQLite 仍为实验方案。Windows 信任所有者、SYSTEM 及管理员；任意 Bash 副作用不自动重放。
 
 ## License
 

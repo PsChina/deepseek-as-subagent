@@ -54,7 +54,7 @@ The production path intentionally keeps the existing JSON/gzip format rather tha
 
 A pending side effect stores a transaction ID selected before child launch. The recovery MCP operation acquires the workspace and session leases, checks ownership and expected revision, matches the exact journal record and appends a recovery result without replay. Unknown or conflicting journal results remain blocked; missing evidence requires explicit independent host attestation. Ordinary delegation cleanup refuses to clear journal records matching a recoverable pending session. Automatic session deletion and host deletion sync preserve such pending sessions. Explicit deletion or acknowledgement remains an operator decision. Contract-bound sessions remain non-resumable. Resume starts a new bounded delegation, not an automatic continuation of an interrupted process or its exact resource counters.
 
-Windows uses explicit protected DACLs at creation and validates foreign read as well as write access before storing or reading transcript bytes. SYSTEM and administrators are trusted. Host deletion probes remain POSIX-only. The full OS/Python CI matrix and real Windows ACL/process tests are acceptance gates; no passing result is asserted here.
+Windows uses explicit protected DACLs at creation and validates foreign read as well as write access before storing or reading transcript bytes. SYSTEM and administrators are trusted. Host deletion probes remain POSIX-only. The full OS/Python CI matrix and real Windows ACL/process tests are acceptance gates. The implementation passed these gates as recorded below.
 
 ## Acceptance matrix for maintainers
 
@@ -69,3 +69,10 @@ Windows uses explicit protected DACLs at creation and validates foreign read as 
 | Terminal failure | Persistence errors after mutation report the transaction ID and DO NOT RETRY, not a false success |
 
 Tests are intended to execute in the existing OS/Python CI matrix; a queued or cancelled run is not acceptance evidence. Do not mark README TODOs complete until a full run against the final commit is green. Keep the PR unmerged if platform acceptance is unavailable. Mixed-version writers are not supported; stop older servers before upgrade and back up the private session store. The experimental SQLite index remains evaluation-only.
+
+## Recorded acceptance and release notes
+
+- Implementation: `ad78ad13fe6354f4b3f4d66409cf29ac5b448951`; merged by PR #41 in `a3ef7731caf06aca46e14aef226f24de2ce59cc2`.
+- [CI run 48361645647, attempt 2](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48361645647): all nine Linux, Windows and macOS jobs across Python 3.10–3.12 succeeded. The suite contains 702 discovered tests, with platform-specific skips. Initial failures were fixed; two cancelled macOS jobs were subsequently rerun.
+- Added Windows confidential session persistence; per-session process exclusion and revision fencing; durable tool-boundary checkpoints and explicit reconciliation; retention protection and reduced duplicate checkpoint writes; legacy snapshot compatibility and real process crash regression coverage.
+- Limits: no SQLite production migration, automatic replay of arbitrary side effects, mixed-version writers, or Windows host-conversation deletion probes. No measured throughput benchmark is claimed. A release tag or distribution publication requires separate verification.
