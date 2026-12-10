@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import session_gc, session_host_probes, session_io
+from . import session_gc, session_host_probes, session_io, windows_host_evidence
 
 logger = logging.getLogger(__name__)
 HOSTS = ("antigravity", "codex", "claude")
@@ -52,7 +52,7 @@ def _load_registry(path: Path) -> dict[str, dict[str, float]]:
 
 
 def _registry_paths(sessions_root: Path) -> tuple[Path, Path, Path]:
-    parent = sessions_root.parent
+    parent = sessions_root if os.name == "nt" else sessions_root.parent
     return parent / "host-conversations.json", parent / ".host-conversations.lock", parent / "host-sync-status.json"
 
 
@@ -68,7 +68,7 @@ def register_host_conversation(
 ) -> bool:
     """Record a confirmed host conversation ID in the cross-process registry."""
     cid = conversation_id.strip() if isinstance(conversation_id, str) else ""
-    if os.name == "nt" or host not in HOSTS or not valid_conversation_id(cid):
+    if host not in HOSTS or not valid_conversation_id(cid):
         return False
     if sessions_root is None:
         from . import session_store
@@ -251,13 +251,15 @@ def _collect_candidates(
 def _run_host_probes(
     candidates: dict[str, set[str]], groups: dict[str, list[dict]], active_ids: set[str], dry_run: bool,
     ag_addr: str, ag_token: str, c_dir: Path, cl_dir: Path, deadline: float,
+    sessions_root: Path, clock: float,
 ) -> tuple[dict[str, dict[str, int]], list[str], dict[str, set[str]], int, int]:
     host_stats: dict[str, dict[str, int]] = {}
     deleted_cids: list[str] = []
     removals: dict[str, set[str]] = {host: set() for host in HOSTS}
     deleted_sessions, freed_bytes = 0, 0
     for host, cids in candidates.items():
-        outcomes = _probe_host_cids(host, cids, ag_addr, ag_token, c_dir, cl_dir, deadline)
+        outcomes = _probe_with_evidence(host, cids, ag_addr, ag_token, c_dir, cl_dir,
+                                        deadline, sessions_root, clock, dry_run)
         stats, d_cids, reg_del, d_cnt, d_bytes = _apply_verdicts(outcomes, groups, active_ids, dry_run)
         host_stats[host] = stats
         deleted_cids.extend(d_cids)
@@ -265,6 +267,19 @@ def _run_host_probes(
         deleted_sessions += d_cnt
         freed_bytes += d_bytes
     return host_stats, deleted_cids, removals, deleted_sessions, freed_bytes
+
+
+def _probe_with_evidence(host, cids, ag_addr, ag_token, c_dir, cl_dir, deadline,
+                         sessions_root, clock, dry_run):
+    if os.name != "nt" or host == "antigravity" or not cids:
+        return _probe_host_cids(host, cids, ag_addr, ag_token, c_dir, cl_dir, deadline)
+    root = c_dir if host == "codex" else cl_dir
+    identity = windows_host_evidence.store_identity(host, root)
+    outcomes = _probe_host_cids(host, cids, ag_addr, ag_token, c_dir, cl_dir, deadline)
+    if identity is None or identity != windows_host_evidence.store_identity(host, root):
+        return {cid: "unknown" for cid in cids}
+    return windows_host_evidence.filter_outcomes(sessions_root, host, identity, outcomes,
+                                                 clock, dry_run=dry_run)
 
 
 def _apply_backfill_local(reg: dict[str, dict[str, float]], additions: dict[str, set[str]], clock: float) -> None:
@@ -307,8 +322,6 @@ def sync_deleted_conversations(
     codex_dir: Path | None = None, claude_dir: Path | None = None,
 ) -> dict[str, object]:
     """Delete DeepSeek sub-sessions only when their confirmed host deleted the conversation."""
-    if os.name == "nt":
-        return {"ok": True, "skipped": "windows"}
     enabled, clock, deadline, ag_addr, ag_token, c_dir, cl_dir = _sync_settings(
         hosts, now, budget_seconds, antigravity_addr, antigravity_token, codex_dir, claude_dir,
     )
@@ -320,6 +333,7 @@ def sync_deleted_conversations(
     candidates = _collect_candidates(groups, reg, enabled, active_ids, current_conversation_id.strip(), clock - MIN_DELETE_GRACE_SECONDS)
     host_stats, deleted_cids, removals, deleted_sessions, freed_bytes = _run_host_probes(
         candidates, groups, active_ids, dry_run, ag_addr, ag_token, c_dir, cl_dir, deadline,
+        sessions_root, clock,
     )
     summary: dict[str, object] = {
         "ok": True, "dry_run": dry_run, "synced_at": clock,
