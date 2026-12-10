@@ -24,6 +24,9 @@ from deepseek_mcp import (
     server,
     session_api,
     session_host_probes,
+    session_io,
+    session_lease,
+    windows_host_evidence,
     session_host_sync,
     session_runner,
     session_store,
@@ -93,7 +96,7 @@ class _MockAntigravityServer:
         self._server.server_close()
 
 
-@unittest.skipIf(os.name == "nt", "session persistence is disabled on Windows")
+@unittest.skipIf(os.name == "nt", "legacy POSIX fixture and symlink semantics; see WindowsHostSyncTests")
 class HostSyncTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -490,6 +493,150 @@ class HostSyncTests(unittest.TestCase):
             with self.assertRaises(sqlite3.DatabaseError):
                 ro.execute("SELECT id FROM threads WHERE id IN (?)", ["t1"]).fetchall()
         self.assertEqual(session_host_probes._query_codex_db(view_db, ["t1"]), (set(), False))
+
+
+
+class WindowsDeletionEvidenceTests(unittest.TestCase):
+    def test_two_negative_scans_with_prior_positive_and_unknown_reset(self):
+        seen = {}
+        apply = windows_host_evidence._apply_one
+        cid = "codex-thread-0001"
+        self.assertEqual(apply(seen, cid, "deleted", 100), "unknown")
+        self.assertEqual(apply(seen, cid, "alive", 200), "alive")
+        self.assertEqual(apply(seen, cid, "deleted", 300), "unknown")
+        self.assertEqual(apply(seen, cid, "deleted", 359), "unknown")
+        self.assertEqual(apply(seen, cid, "unknown", 360), "unknown")
+        self.assertEqual(apply(seen, cid, "deleted", 400), "unknown")
+        self.assertEqual(apply(seen, cid, "deleted", 460), "deleted")
+        self.assertEqual(apply(seen, cid, "alive", 461), "alive")
+        self.assertEqual(apply(seen, cid, "deleted", 462), "unknown")
+
+
+@unittest.skipUnless(os.name == "nt", "native Windows ACL and host-store acceptance")
+class WindowsHostSyncTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.sessions = self.root / "sessions"
+        self.codex = self.root / "codex"
+        self.claude = self.root / "claude"
+        for directory in (self.sessions, self.codex, self.codex / "sessions",
+                          self.codex / "archived_sessions", self.claude,
+                          self.claude / "projects", self.claude / "projects" / "project"):
+            session_io.ensure_private_dir(directory, create=True)
+        patcher = patch.object(session_store, "SESSIONS_DIRECTORY", self.sessions)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.now = time.time()
+
+    def _seed(self, sid, cid, host, **extra):
+        session_store.save(self.workspace, {"session_id": sid, "conversation_id": cid,
+            "host_kind": host, "updated_at": self.now - 3600, "status": "completed",
+            **extra}, [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            maintenance=False)
+
+    def _sync(self, host, offset, **kwargs):
+        return session_host_sync.sync_deleted_conversations(
+            self.sessions, set(), hosts=(host,), now=self.now + offset,
+            codex_dir=kwargs.pop("codex_dir", self.codex), claude_dir=self.claude,
+            antigravity_addr=kwargs.pop("antigravity_addr", ""),
+            antigravity_token=kwargs.pop("antigravity_token", ""), **kwargs)
+
+    def _exists(self, sid):
+        return session_store.load_meta(self.workspace, sid) is not None
+
+    def test_codex_lifecycle_archive_and_unknown_preserved(self):
+        gone, archived, unknown = "codex-delete-1111", "codex-archive-2222", "codex-unknown-3333"
+        self._seed("111111111111", gone, "codex")
+        self._seed("222222222222", archived, "codex")
+        self._seed("333333333333", unknown, "codex")
+        path = self.codex / "sessions" / f"rollout-{gone}.jsonl"
+        archive = self.codex / "archived_sessions" / f"rollout-{archived}.jsonl.zst"
+        session_io.atomic_write_bytes(path, b"{}")
+        session_io.atomic_write_bytes(archive, b"archive")
+        self.assertEqual(self._sync("codex", 0)["hosts"]["codex"]["alive"], 2)
+        path.unlink()
+        self.assertEqual(self._sync("codex", 61)["deleted_sessions"], 0)
+        self.assertEqual(self._sync("codex", 122, dry_run=True)["deleted_sessions"], 1)
+        self.assertTrue(self._exists("111111111111"))
+        self.assertEqual(self._sync("codex", 123)["deleted_sessions"], 1)
+        self.assertFalse(self._exists("111111111111"))
+        self.assertTrue(self._exists("222222222222"))
+        self.assertTrue(self._exists("333333333333"))
+
+    def test_codex_database_and_corruption_fail_closed(self):
+        cid = "codex-db-11111111"
+        sid = "111111111111"
+        self._seed(sid, cid, "codex")
+        db = self.codex / "state_5.sqlite"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO threads VALUES (?)", (cid,))
+            conn.commit()
+        self.assertEqual(self._sync("codex", 0)["hosts"]["codex"]["alive"], 1)
+        db.write_bytes(b"corrupt")
+        for offset in (61, 122):
+            self.assertEqual(self._sync("codex", offset)["deleted_sessions"], 0)
+        self.assertTrue(self._exists(sid))
+
+    def test_other_local_store_cannot_inherit_deletion_witness(self):
+        cid, sid = "codex-other-store-1111", "111111111111"
+        self._seed(sid, cid, "codex")
+        path = self.codex / "sessions" / f"{cid}.jsonl"
+        session_io.atomic_write_bytes(path, b"{}")
+        self._sync("codex", 0)
+        other = self.root / "other-codex"
+        session_io.ensure_private_dir(other, create=True)
+        session_io.ensure_private_dir(other / "sessions", create=True)
+        for offset in (61, 122, 183):
+            self.assertEqual(self._sync("codex", offset, codex_dir=other)["deleted_sessions"], 0)
+        self.assertTrue(self._exists(sid))
+
+    def test_claude_live_lease_and_pending_effect_protection(self):
+        cid = "claude-deleted-1111"
+        sid, pending = "111111111111", "222222222222"
+        self._seed(sid, cid, "claude")
+        self._seed(pending, cid, "claude", pending_effect={"id": "tool1", "tool": "Edit"})
+        path = self.claude / "projects" / "project" / f"{cid}.jsonl"
+        session_io.atomic_write_bytes(path, b"{}")
+        self._sync("claude", 0)
+        path.unlink()
+        self._sync("claude", 61)
+        scope = session_store.scope_directory(self.workspace, create=False)
+        with session_lease.acquire(scope, sid):
+            self.assertEqual(self._sync("claude", 122)["deleted_sessions"], 0)
+        self.assertTrue(self._exists(sid))
+        self.assertEqual(self._sync("claude", 183)["deleted_sessions"], 1)
+        self.assertFalse(self._exists(sid))
+        self.assertTrue(self._exists(pending))
+
+    def test_antigravity_authenticated_not_found_and_registry(self):
+        cid, sid = "ag-deleted-1111", "111111111111"
+        self._seed(sid, cid, "antigravity")
+        self.assertTrue(session_host_sync.register_host_conversation(
+            "antigravity", cid, sessions_root=self.sessions, now=self.now))
+        registry, _, _ = session_host_sync._registry_paths(self.sessions)
+        self.assertIn(cid, session_host_sync._load_registry(registry)["antigravity"])
+        with _MockAntigravityServer({}) as srv:
+            result = self._sync("antigravity", 0, antigravity_addr=srv.addr,
+                                antigravity_token="csrf-secret")
+        self.assertEqual(result["deleted_sessions"], 1)
+        self.assertFalse(self._exists(sid))
+
+    def test_windows_junction_prevents_negative_scan(self):
+        import subprocess
+        target = self.root / "outside"
+        target.mkdir()
+        link = self.codex / "sessions" / "linked"
+        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.addCleanup(lambda: link.rmdir() if link.exists() else None)
+        cid = "codex-junction-1111"
+        self.assertEqual(session_host_probes.probe_codex_batch({cid}, self.codex)[cid], "unknown")
 
 
 if __name__ == "__main__":

@@ -342,7 +342,7 @@ def sync_deleted_conversations(
         "deleted_conversations": sorted(deleted_cids), "deleted_sessions": deleted_sessions,
         "freed_bytes": freed_bytes, "hosts": host_stats,
     }
-    if not dry_run:
+    if not dry_run and (os.name != "nt" or session_io.is_owned_dir(sessions_root)):
         _merge_registry_delta(sessions_root, set(groups), additions, removals, clock)
         _write_sync_status(sessions_root, summary)
     return summary
