@@ -33,6 +33,10 @@ EXPECTED_TOOLS = {
     "delegate_to_deepseek_readonly_with_contract",
     "start_deepseek_with_contract",
     "start_deepseek_readonly_with_contract",
+    "delegate_to_deepseek_in_worktree",
+    "start_deepseek_in_worktree",
+    "list_deepseek_worktrees",
+    "remove_deepseek_worktree",
 }
 
 
