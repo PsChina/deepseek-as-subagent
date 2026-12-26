@@ -207,7 +207,8 @@ def _installer_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
         project / "skills" / "delegate-to-deepseek" / "SKILL.md",
     )
     shutil.copy2(ROOT / "commands" / "ds.md", project / "commands" / "ds.md")
-    _write_executable(fake_bin / "python3.12", FAKE_PYTHON)
+    for candidate in ("python3.13", "python3.12", "python3.11", "python3.10"):
+        _write_executable(fake_bin / candidate, FAKE_PYTHON)
     _write_executable(fake_bin / "claude", FAKE_CLAUDE)
     _write_executable(fake_bin / "mv", FAKE_MV)
     _write_executable(fake_bin / "cp", FAKE_CP)

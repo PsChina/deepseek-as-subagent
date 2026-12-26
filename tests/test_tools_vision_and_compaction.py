@@ -74,7 +74,7 @@ class CodingToolEnhancementTests(unittest.TestCase):
     def test_read_numbered_with_offset_limit_and_plain_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
-            (ws / "sample.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+            (ws / "sample.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8", newline="\n")
             plain = tools._execute_read({"path": "sample.py"}, ws)
             self.assertEqual(plain, "line1\nline2\nline3\nline4\n")
 
@@ -137,11 +137,11 @@ class CodingToolEnhancementTests(unittest.TestCase):
                 "intro\nTarget Alpha\nmiddle\nfiller\nfiller2\ntarget beta\noutro\n",
                 encoding="utf-8",
             )
-            case_sensitive = tools._execute_grep({"pattern": "TARGET", "path": "."}, ws)
+            case_sensitive = tools._execute_grep({"pattern": "TARGET"}, ws)
             self.assertIn("No matches", case_sensitive)
 
             ci_ctx = tools._execute_grep(
-                {"pattern": "TARGET", "path": ".", "ignore_case": True, "context_lines": 1},
+                {"pattern": "TARGET", "ignore_case": True, "context_lines": 1},
                 ws,
             )
             self.assertIn("notes.txt-1- intro", ci_ctx)
@@ -151,7 +151,7 @@ class CodingToolEnhancementTests(unittest.TestCase):
             self.assertIn("notes.txt:6: target beta", ci_ctx)
 
             files_only = tools._execute_grep(
-                {"pattern": "target", "path": ".", "ignore_case": True, "files_only": True},
+                {"pattern": "target", "ignore_case": True, "files_only": True},
                 ws,
             )
             self.assertIn("notes.txt: 2 match(es)", files_only)
