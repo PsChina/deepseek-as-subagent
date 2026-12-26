@@ -111,6 +111,12 @@ and gets a result back. Token savings are end-to-end.
 ## What's in the box
 
 - **MCP server** (Python, stdio transport)
+- **True SSE streaming & live progress**: `stream` defaults to `true` on official DeepSeek endpoints (with transparent JSON fallback) and streams live thinking/responding/tool-call telemetry via MCP `report_progress` and `get_deepseek_status`'s `live_progress`
+- **Per-slot multi-provider routing & DeepSeek cost ledger**: configure `flash_base_url` / `pro_base_url` and `*_api_key_env` to pair e.g. a local Flash server with cloud Pro without leaking secrets; official DeepSeek runs report Peak/Off-Peak USD cost & prefix-cache savings
+- **Upgraded coding tools, context compaction & host diff**: `Read(numbered=true)`, atomic `Edit(edits=[...])` with near-match line hints, `Grep(ignore_case, context_lines, files_only)`, high-water-mark context compaction preserving `reasoning_content`, and host-observed `[deepseek-mcp diff]` summaries
+- **Git worktree isolation & parallel same-repo jobs**: `delegate_to_deepseek_in_worktree`, `start_deepseek_in_worktree`, `list_deepseek_worktrees`, and `remove_deepseek_worktree` run multiple coding agents concurrently on isolated `deepseek/<id>` branches without blocking the primary working tree
+- **OS/container Bash sandbox & Task Contract self-heal**: optional `bash_sandbox` (`trusted_host` | `auto` | `sandbox_exec` | `bwrap` | `docker` with digest-pinned `sandbox_docker_image`) plus opt-in Task Contract `verification.run_success_checks` and bounded `max_repair_attempts`
+- **Native multimodal image input**: attach up to 4 workspace PNG/JPEG/GIF/WebP files via `images=[...]` or let the model `Read` workspace images directly (magic-byte verified; raw base64 stripped before session persistence)
 - **Coding and read-only delegation**: `delegate_to_deepseek` / `delegate_to_deepseek_readonly`
 - **Steerable background jobs**: `start_deepseek` / `start_deepseek_readonly` plus shared controls
 - **Flash / Pro model routing**: host chooses a stable profile; users control the actual provider model IDs in config
@@ -348,9 +354,16 @@ receive.
   "max_output_tokens": 16384,
   "max_total_tokens": 1000000,
   "max_run_seconds": 18000,
+  "stream": true,
+  "bash_sandbox": "trusted_host",
   "allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
 }
 ```
+
+Optional advanced settings in `~/.deepseek-mcp/config.json`:
+- **Per-slot hybrid routing**: `flash_base_url`, `pro_base_url`, `flash_api_key_env`, `pro_api_key_env` (and POSIX-only `flash_api_key` / `pro_api_key`; forbidden on Windows). HTTP/loopback slots never inherit hosted keys.
+- **SSE streaming**: `stream` (boolean; auto-enabled on official DeepSeek endpoints, auto-disabled on generic endpoints unless explicitly set).
+- **OS/container Bash sandbox**: `bash_sandbox` (`"trusted_host"` default, `"auto"`, `"sandbox_exec"` on macOS, `"bwrap"` on Linux, or `"docker"` requiring digest-pinned `"sandbox_docker_image": "image@sha256:..."`). Fails closed if the requested backend is unavailable.
 
 `flash` and `pro` configure the provider model IDs for the two MCP profiles.
 Claude/Codex still passes only `model="flash"` or `model="pro"`.

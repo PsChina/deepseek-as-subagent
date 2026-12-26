@@ -14,19 +14,22 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 - `DEEPSEEK_MODE=off` 时不要派工。
 - DeepSeek 读取的文件内容会发送到配置的 API endpoint；敏感工作区不得派工。
 - coding 能力固定为 Read / Write / Edit / Bash / Glob / Grep / NotebookEdit；readonly 固定为 Read / Glob / Grep。不得通过 task、steering 或其它参数提权。
-- coding Bash 是受边界约束的 trusted-host Bash，不是操作系统级沙箱。
-- 派工结果必须由主 Agent 独立验证，失败由主 Agent 收口。
+- coding Bash 默认为受边界约束的 trusted-host Bash；用户可在 `config.json` 中显式配置 `bash_sandbox`（`auto` / `sandbox_exec` / `bwrap` / `docker`）启用 OS/容器级沙箱隔离。
+- 派工结果必须由主 Agent 独立验证，失败由主 Agent 收口（返回结果附带宿主机观测的 `[deepseek-mcp diff]` 与估算成本；Task Contract 还可显式开启 `verification.run_success_checks` 进行宿主机自检与自愈修复）。
 - Write / Edit / NotebookEdit 的事务日志不再阻塞后续委派：一致或已被后续编辑覆盖的记录会在下次委派前自动清理，分歧记录（`uncertain`）会先归档到 `~/.deepseek-mcp/discarded-mutations.jsonl` 再清理；`get_deepseek_recovery()` 与 `acknowledge_deepseek_mutations(...)` 仍保留用于显式复核实际文件。trusted-host Bash 的改动不进入事务日志。
 
 ## 2. API 选择
 
 | 需求 | API |
 |---|---|
-| coding，直接等结果 | `delegate_to_deepseek(task, context="", model="flash", conversation_id="", label="")` |
-| 纯静态文件分析，直接等结果 | `delegate_to_deepseek_readonly(task, context="", model="flash", conversation_id="", label="")` |
-| coding，需要 steering / status / cancel | `start_deepseek(task, context="", model="flash", conversation_id="", label="")` |
-| readonly，需要 steering / status / cancel | `start_deepseek_readonly(task, context="", model="flash", conversation_id="", label="")` |
-| 查询后台任务 | `get_deepseek_status(job_id)` |
+| coding，直接等结果 | `delegate_to_deepseek(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| 纯静态文件分析，直接等结果 | `delegate_to_deepseek_readonly(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| coding，需要 steering / status / cancel | `start_deepseek(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| readonly，需要 steering / status / cancel | `start_deepseek_readonly(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| 隔离 Git worktree 同步 coding | `delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, conversation_id="", label="", images=None)` |
+| 隔离 Git worktree 并行后台 coding | `start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", conversation_id="", label="", images=None)` |
+| 列出 / 清理受管 Git worktree | `list_deepseek_worktrees()` / `remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)` |
+| 查询后台任务（含实时流式进度 `live_progress`） | `get_deepseek_status(job_id)` |
 | 追加/修正后台指令 | `send_deepseek_message(job_id, message)` |
 | 取消后台任务 | `cancel_deepseek(job_id)` |
 | 获取最终结果 | `get_deepseek_result(job_id)` |
@@ -38,7 +41,7 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 | 查询 mutation recovery | `get_deepseek_recovery()` |
 | 确认已核验 mutation | `acknowledge_deepseek_mutations(transaction_ids)` |
 
-只读、搜索、review 已存在文件且整个任务不执行命令/写文件时用 readonly；其余或不确定时用 coding。readonly job 后续需要 Bash 或写文件时，结束/取消后重新启动 coding job，不能 steering 提权。
+只读、搜索、review 已存在文件且整个任务不执行命令/写文件时用 readonly；其余或不确定时用 coding。readonly job 后续需要 Bash 或写文件时，结束/取消后重新启动 coding job，不能 steering 提权。需要在同一仓库并发执行多个独立开发任务（或隔离改动分支）时，使用 `start_deepseek_in_worktree` / `delegate_to_deepseek_in_worktree`；涉及截图/UI/架构图审查时，可通过 `images=["path/to/shot.png"]` 附带最多 4 张工作区图片（或让模型用 `Read` 直接读取）。
 
 ### 会话追溯与续做
 

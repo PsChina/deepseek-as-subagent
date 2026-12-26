@@ -99,6 +99,12 @@ Codex 和其它 MCP 客户端见下方安装说明。
 ## 包含什么
 
 - **MCP server**（Python，stdio）
+- **真 SSE 流式与实时进度**：DeepSeek 官方端点默认启用 `stream=true`（服务端返回普通 JSON 时自动兼容回退），实时把思考/输出/工具规划字符进度同步到 MCP `report_progress` 与 `get_deepseek_status` 的 `live_progress`
+- **按槽位多 Provider 路由与真实成本账本**：支持 `flash_base_url` / `pro_base_url` 与 `*_api_key_env`（如本地模型跑 Flash + 官方云端跑 Pro，严格防密钥泄漏）；官方 DeepSeek 调用自动核算 Peak/Off-Peak 估算费用与前缀缓存节省额
+- **编码工具增强、长上下文压缩与宿主机 Diff 摘要**：支持 `Read(numbered=true)`、原子批量 `Edit(edits=[...])` 与近似行号提示、`Grep(ignore_case, context_lines, files_only)`、保留 `reasoning_content` 的高水位工具输出折叠，以及宿主机独立采集的 `[deepseek-mcp diff]`
+- **Git Worktree 隔离与同仓库多任务并行**：新增 `delegate_to_deepseek_in_worktree`、`start_deepseek_in_worktree`、`list_deepseek_worktrees`、`remove_deepseek_worktree`，在同一仓库上安全并发运行多个隔离分支子代理
+- **OS/容器级 Bash 沙箱与 Task Contract 自动验收自愈**：可选 `bash_sandbox`（`trusted_host` | `auto` | `sandbox_exec` | `bwrap` | `docker` + `@sha256` 固定镜像）以及 Task Contract 可选 `verification.run_success_checks` + `max_repair_attempts` 自动修复闭环
+- **原生多模态图片输入**：支持 `images=[...]` 附带最多 4 张工作区 PNG/JPEG/GIF/WebP 图片或由模型 `Read` 直接看图（魔数校验 + 落盘会话自动剥离 base64）
 - **coding 与只读委派**：`delegate_to_deepseek` / `delegate_to_deepseek_readonly`
 - **后台可控任务**：`start_deepseek` / `start_deepseek_readonly` 与共用控制 API
 - **Flash / Pro 模型路由**：主 Agent 只选稳定档位，用户在配置里控制真实 provider 模型名
@@ -310,9 +316,16 @@ max_retries=0
   "max_output_tokens": 16384,
   "max_total_tokens": 1000000,
   "max_run_seconds": 18000,
+  "stream": true,
+  "bash_sandbox": "trusted_host",
   "allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
 }
 ```
+
+可选高级配置字段：
+- **按槽位混合路由**：`flash_base_url`、`pro_base_url`、`flash_api_key_env`、`pro_api_key_env`（以及仅限 POSIX 的 `flash_api_key` / `pro_api_key`，Windows 禁止落盘密钥）；HTTP/loopback 槽位绝不继承云端密钥。
+- **SSE 流式传输**：`stream`（布尔值；官方 DeepSeek 端点默认自动开启，通用端点默认关闭，可显式覆盖）。
+- **OS/容器级 Bash 沙箱**：`bash_sandbox`（默认 `"trusted_host"`，可选 `"auto"`、macOS `"sandbox_exec"`、Linux `"bwrap"` 或 `"docker"` 配合固定 `@sha256` 摘要的 `sandbox_docker_image`），所选后端不可用时 fail-closed。
 
 `flash` 和 `pro` 配置两个 MCP 档位对应的实际模型名。Claude/Codex 仍然只传
 `model="flash"` 或 `model="pro"`。

@@ -24,6 +24,12 @@ schemas and calls remain unchanged.
   "limits": {
     "max_tool_calls": 40,
     "max_mutation_bytes": 10485760
+  },
+  "verification": {
+    "run_success_checks": true,
+    "sandbox": "auto",
+    "timeout_seconds": 60,
+    "max_repair_attempts": 1
   }
 }
 ~~~
@@ -60,17 +66,36 @@ by the file-I/O resolver immediately before descriptor-based access or commit.
   package-manager, SSH, cloud, Kubernetes, Docker, Git internal metadata
   (including remote configuration), and private-key credentials.
 
+## Opt-in host verification & self-heal loop
+
+The optional `verification` block lets the **host** automatically execute the
+declared `constraints.success_checks` inside a bounded OS or container sandbox
+after the model finishes, without exposing unrestricted Bash to the model:
+
+- `run_success_checks` (bool, default `false`): when `true`, the host executes
+  each declared command in `constraints.success_checks` after the agent stops.
+- `sandbox`: `"auto"` (default; macOS `sandbox-exec` or Linux `bwrap`, fail-closed
+  if unavailable), `"sandbox_exec"`, `"bwrap"`, `"docker"` (requires digest-pinned
+  `sandbox_docker_image` in `config.json`), or `"trusted_host"`.
+- `timeout_seconds` (1–300, default `60`): per-check hard timeout.
+- `max_repair_attempts` (0–3, default `0`): when checks fail and repair attempts
+  remain, the host feeds a bounded diagnostic failure tail back to the agent for
+  an automatic self-heal turn within the same immutable Task Contract, then
+  re-verifies.
+
+Legacy contracts that omit `verification` remain byte-for-byte compatible: their
+canonical contract digest is unchanged, and `success_checks` remain `not_run`.
+
 ## Current limitations
 
-Bash is intentionally unavailable whenever a Task Contract is supplied. A
-shell command can bypass file-tool path scopes; exposing Bash before a real
-command allowlist or OS-level sandbox exists would make the contract misleading.
-Calls without a contract retain existing Bash behavior.
+Interactive Bash inside the model's tool set remains disabled whenever a Task
+Contract is supplied so the model cannot bypass file-tool path scopes. Host-side
+`verification.run_success_checks` runs only the caller-declared check commands
+inside the configured sandbox.
 
-`must_not_change` and `success_checks` are supplied to the model as task
-instructions. They are not proof of compliance. The handoff records evidence
-but does not automatically execute `success_checks`; a model's final text is
-not test evidence.
+`must_not_change` and `expected_outputs` remain task instructions requiring
+independent review. When `verification.run_success_checks` is omitted or `false`,
+`success_checks` are listed as `not_run`.
 
 
 ## Execution audit and structured handoff
@@ -87,8 +112,14 @@ execution counts, and mutation-record integrity. Edit and NotebookEdit
 mutations are checked against both read and write scopes. It deliberately
 distinguishes these from functional verification:
 
-- `success_checks` are listed as `not_run` unless a separate verifier has
-  actually executed them.
+- `success_checks` are listed as `not_run` unless `verification.run_success_checks`
+  (or an external verifier) executed them, in which case each entry records
+  `status` (`passed` / `failed` / `timed_out` / `sandbox_unavailable`) and
+  `evidence` (`exit_code`, `duration_ms`, `sandbox`).
+- `verification_status=checks_passed` means policy, resource limits, workspace
+  readback, and all host-executed `success_checks` passed (with no unverified
+  semantic constraints or expected outputs). Keep `needs_review=true` for final
+  human/host review.
 - `must_not_change` constraints are marked `not_verified` and require
   independent review.
 - `expected_outputs` are marked `not_validated` until a reviewer confirms
