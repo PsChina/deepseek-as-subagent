@@ -12,15 +12,20 @@ criteria before relying on it.
 
 API reference:
 - `ping()`: check that the MCP server is available.
-- `delegate_to_deepseek(task, context="", model="flash")`: wait for full coding to
-  finish; it cannot be steered, queried, or cancelled while running.
-- `delegate_to_deepseek_readonly(task, context="", model="flash")`: wait for
-  file-only analysis with Read/Glob/Grep; it has no Bash or mutation tools and
-  cannot be controlled while running.
-- `start_deepseek(task, context="", model="flash")` /
-  `start_deepseek_readonly(task, context="", model="flash")`: start a coding or
-  read-only background job and return `job_id`.
-- `get_deepseek_status(job_id)`: read a background job's state.
+- `delegate_to_deepseek(task, context="", model="flash", images=None)`: wait for
+  full coding to finish; it cannot be steered, queried, or cancelled while running.
+- `delegate_to_deepseek_readonly(task, context="", model="flash", images=None)`:
+  wait for file-only analysis with Read/Glob/Grep; no Bash or mutation tools.
+- `start_deepseek(task, context="", model="flash", images=None)` /
+  `start_deepseek_readonly(task, context="", model="flash", images=None)`: start a
+  coding or read-only background job and return `job_id`.
+- `delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, images=None)` /
+  `start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", images=None)`:
+  run coding work inside an isolated Git worktree (`deepseek/<id>`), enabling
+  concurrent same-repo delegations without blocking the primary workspace.
+- `list_deepseek_worktrees()` / `remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)`:
+  inspect managed worktree status/diff or safely remove finished worktrees.
+- `get_deepseek_status(job_id)`: read a background job's state and `live_progress`.
 - `send_deepseek_message(job_id, message)`: add or correct its task instruction.
 - `cancel_deepseek(job_id)`: cancel a background job.
 - `get_deepseek_result(job_id)`: return its final result, or not-ready state.
@@ -40,27 +45,26 @@ API reference:
 - `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)`:
   explicitly delete matching sessions (supports `dry_run=True`).
 `task` states the goal and acceptance criteria; optional `context` supplies paths,
-constraints, and project conventions. `model` is exactly `flash` or `pro`: omit it
-for Flash. Pass your host Conversation ID (if available) as `conversation_id` to
-isolate concurrent windows, and `label` (e.g. repo/topic) in multi-repo workspaces.
+constraints, and project conventions; optional `images` attaches up to 4
+workspace-relative PNG/JPEG/GIF/WebP files for vision-capable models. `model` is
+exactly `flash` or `pro`: omit it for Flash. Pass your host Conversation ID (if
+available) as `conversation_id` to isolate concurrent windows, and `label` (e.g.
+repo/topic) in multi-repo workspaces.
 
 Model routing guidance:
-- `flash`: strong frontier coding-agent tier, roughly high-end Sonnet to Opus-
-  competitive depending on task. DeepSeek V4.1-Flash-1017 beats Opus 5 on the
-  model-card results for DeepSWE v1.1, Automation-Bench, Agents' Last Exam, and
-  Apex Bench, but trails on Terminal-Bench 4.0, ProgramBench, and NL2Repo-Bench:
-  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017. Use it by default
+- `flash`: strong frontier coding-agent tier, default workhorse. `deepseek-flash`
+  serves DeepSeek-V4.1-Flash-1214 (1M context, 384K max output, MIT open weights;
+  optimized parallel tool calling and long-horizon coding/terminal tasks:
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). Use it by default
   for normal coding, review, investigation, refactoring, tests, batch work, and
   most multi-file tasks.
-- `pro`: intended flagship difficult-task tier, roughly Opus/Sol-class. Use it for
-  complex debugging, architecture, difficult cross-file reasoning, high-failure-
-  cost changes, or when Flash has failed.
-- Routing caveat: as of 2026-10-22, DeepSeek says `deepseek-v4-pro` requests route
-  to V4.1-Flash until V4.1-Pro launches:
-  https://www.deepseek.com/en/news/deepseek-v4-1-flash/. If the configured Pro
-  slot still uses that alias, it is not a real capability upgrade.
+- `pro`: flagship difficult-task tier. `deepseek-v4-pro` remains active on its
+  own model (`DeepSeek-V4-Pro-0813`, 1.6T MoE, 1M context, 384K max output;
+  DeepSeek reverted its earlier September 2026 routing plan to Flash). Use it
+  for complex debugging, architecture, difficult cross-file reasoning,
+  high-failure-cost changes, or when Flash has failed.
 Prefer Flash for ordinary work; choose Pro when task difficulty or a failed Flash
-attempt justifies escalation and the configured Pro slot is actually stronger.
+attempt justifies escalation.
 
 Selection: use `delegate_*` when the host can wait for completion. Use `start_*`
 when it needs steering, status, or cancellation. Use readonly only for pure
@@ -70,7 +74,8 @@ the job. Steering cannot enable Bash or mutation tools: if a readonly job later
 needs either, cancel or finish it and create a new coding job.
 
 DeepSeek cannot see host chat or project instructions; pass needed context
-explicitly. One OS lease permits one DeepSeek execution per canonical workspace,
+explicitly. One OS lease permits one DeepSeek execution per canonical workspace
+(use `*_in_worktree` to run multiple tasks concurrently against the same Git repo),
 but it cannot prevent the host, IDE, or other processes from editing that workspace.
 While a coding background job is running, the host should steer, query, or cancel
 that job instead of independently mutating the same workspace; resume host-side

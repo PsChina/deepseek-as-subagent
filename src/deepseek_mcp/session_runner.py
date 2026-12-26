@@ -253,6 +253,8 @@ class SessionRecorder:
         self.meta["duration_seconds"] += float(stats.get("duration_seconds", 0))
         if "final_message" in stats:
             self.meta["final_message"] = str(stats.get("final_message", ""))[:PREVIEW_CHARS]
+        if isinstance(stats.get("cost"), dict):
+            self.meta["cost"] = stats["cost"]
 
     def finish(self, result: dict | None = None, error: BaseException | None = None) -> None:
         try:

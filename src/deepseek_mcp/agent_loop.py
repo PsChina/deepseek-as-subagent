@@ -8,12 +8,27 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .agent_finalize import (
+    append_tool_result_with_vision,
+    build_final_result,
+    flush_pending_vision,
+    maybe_verify_contract,
+)
+from .agent_parallel import (
+    MAX_PARALLEL_READONLY_TOOLS,
+    READONLY_PARALLEL_TOOLS,
+    execute_readonly_chunk,
+    readonly_chunk_end,
+)
 from .agent_steering import (_append_control_messages, _append_skipped_tool_responses,
     _append_steering_update, _poll_control_messages)
 from .agent_prompt import SYSTEM_PROMPT_TEMPLATE
 from .bash_outcome import BashOutcome, record_bash_result
 from .config import Config
+from .context_compactor import compact_messages_if_needed
 from .hard_deadline import Deadline, HardDeadline
+from .mcp_progress import report_agent_progress
+from .multimodal import build_initial_user_content
 from .mutation_outcome import (
     MutationAccumulator,
     MutationRecord,
@@ -40,7 +55,6 @@ from .resource_budget import (
 from .run_progress import attach_progress
 from .tools import build_tool_schemas, execute_tool
 from .tool_process import execute_in_subprocess
-from .workspace_evidence import collect_workspace_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +96,18 @@ class _AgentState:
     bash_outcome: BashOutcome = field(default_factory=BashOutcome)
     mutation_budget: MutationBudget = field(default_factory=MutationBudget)
     mutations: MutationAccumulator = field(default_factory=MutationAccumulator)
+    compactions: int = 0
+    attached_images: int = 0
+    pending_vision_messages: list[dict] = field(default_factory=list)
+    repair_attempts: int = 0
+    check_results: list[dict] = field(default_factory=list)
 
 
-def _apply_resume_history(messages: list[dict], history: list[dict], task: str) -> None:
+def _apply_resume_history(messages: list[dict], history: list[dict], task_content: str | list[dict]) -> None:
     server_system = messages[0]
     rest = history[1:] if history[0].get("role") == "system" else history
     first = history[0] if history[0] == server_system else server_system
-    messages[:] = [first, *rest, {"role": "user", "content": task}]
+    messages[:] = [first, *rest, {"role": "user", "content": task_content}]
 
 
 def run_agent(
@@ -101,22 +120,27 @@ def run_agent(
     execution_lease_fd: int | None = None,
     recorder=None,
     history: list[dict] | None = None,
+    images: list[str] | None = None,
 ) -> dict:
     """Run until a final response or a configured safety limit is reached.
 
     `history` continues a prior conversation: `task` becomes its next user turn.
     `recorder` receives the live message list so the host can trace the run.
     """
+    try:
+        user_content = build_initial_user_content(task, images, config)
+    except ValueError as error:
+        raise AgentLoopError(str(error)) from None
     controls = _AgentControls(control_poll, control_finalize, cancel_signal)
     state = _create_agent_state(
-        task,
+        user_content,
         config,
         build_tool_schemas(config.allowed_tools),
         controls,
         execution_lease_fd,
     )
     if history:
-        _apply_resume_history(state.messages, history, task)
+        _apply_resume_history(state.messages, history, user_content)
     if recorder is not None:
         recorder.bind(state.messages)
         state.recorder = recorder
@@ -156,7 +180,7 @@ def _raise_with_mutation_records(
 
 
 def _create_agent_state(
-    task: str,
+    task: str | list[dict],
     config: Config,
     tools: list[dict],
     controls: _AgentControls,
@@ -185,6 +209,10 @@ def _run_turn(state: _AgentState, turn: int) -> dict | None:
     _ensure_token_budget_available(state)
     _check_cancel(state.controls.cancel)
     _append_control_messages(state.messages, state.controls.poll)
+    compacted = compact_messages_if_needed(state.messages)
+    if compacted:
+        state.compactions += compacted
+        logger.info("Turn %d compacted %d older bulky tool output(s)", turn, compacted)
     _enforce_history_budget(state.messages)
     request_bytes = _encoded_size(
         {"messages": state.messages, "tools": state.tools}, ensure_ascii=False,
@@ -199,6 +227,7 @@ def _run_turn(state: _AgentState, turn: int) -> dict | None:
         deadline=state.deadline,
     )
     message = _record_response(state, response, request_bytes)
+    report_agent_progress(state, turn + 1)
     _check_cancel(state.controls.cancel)
     if not message.tool_calls:
         return _finalize_or_steer(state, message, turn)
@@ -229,11 +258,16 @@ def _record_response(state: _AgentState, response, request_bytes: int = 0):
     state.last_request_bytes = request_bytes
     if max(
         state.prompt_tokens + state.completion_tokens, state.budget_tokens
-    ) > MAX_TOTAL_TOKENS_PER_RUN:
+    ) > _token_budget_limit(state):
         raise AgentBudgetExceeded("run token budget exceeded")
     state.messages.append(assistant_message)
     _enforce_history_budget(state.messages)
     return message
+
+
+def _token_budget_limit(state: _AgentState) -> int:
+    configured = getattr(state.config, "max_total_tokens", None)
+    return MAX_TOTAL_TOKENS_PER_RUN if configured is None else configured
 
 
 def _ensure_token_budget_available(state: _AgentState) -> None:
@@ -241,7 +275,7 @@ def _ensure_token_budget_available(state: _AgentState) -> None:
         state.prompt_tokens + state.completion_tokens,
         getattr(state, "budget_tokens", 0),
     )
-    if metered >= MAX_TOTAL_TOKENS_PER_RUN:
+    if metered >= _token_budget_limit(state):
         raise AgentBudgetExceeded("run token budget exhausted")
 
 
@@ -256,7 +290,7 @@ def _ensure_request_budget(state: _AgentState, request_bytes: int) -> None:
         getattr(state, "last_prompt_tokens", 0) + _estimate_tokens(growth),
     )
     reserved = prompt + getattr(state.config, "max_output_tokens", MAX_OUTPUT_TOKENS_PER_REQUEST)
-    if reserved > MAX_TOTAL_TOKENS_PER_RUN - used:
+    if reserved > _token_budget_limit(state) - used:
         raise AgentBudgetExceeded("run token budget cannot cover another provider request")
 
 
@@ -304,53 +338,56 @@ def _finalize_or_steer(state: _AgentState, message, turn: int) -> dict | None:
         _append_steering_update(state.messages, updates)
         _enforce_history_budget(state.messages)
         return None
+    if maybe_verify_contract(state, turn, _remaining_seconds(state.deadline)):
+        _enforce_history_budget(state.messages)
+        return None
     return _build_result(state, message.content, turn)
 
 
 def _build_result(state: _AgentState, content: str | None, turn: int) -> dict:
     if not content or not content.strip():
         raise AgentIncompleteResponse("model returned an empty final response")
-    policy = getattr(state.config, "effective_policy", None)
-    total_tokens = state.prompt_tokens + state.completion_tokens
-    final_message = content
-    notices = filter(
-        None,
-        (state.mutations.recovery_notice(), state.mutations.warning_notice()),
+    return build_final_result(state, content, turn)
+
+
+def _execute_readonly_batch(state: _AgentState, batch, turn: int) -> None:
+    max_bash_timeout = max(1, int(_remaining_seconds(state.deadline)))
+    state.tool_calls += len(batch)
+    results = execute_readonly_chunk(
+        batch, turn, state.config, execute_one=_execute_one_tool,
+        execution_lease_fd=state.execution_lease_fd,
+        mutation_budget=state.mutation_budget,
+        max_bash_timeout=max_bash_timeout,
+        cancel_signal=state.controls.cancel,
+        deadline=state.deadline,
+        outcome_reporter=state.mutations.add,
     )
-    final_message = "\n\n".join((*notices, final_message))
-    return {
-        "final_message": final_message,
-        "turns_used": turn + 1,
-        "tokens": {
-            "prompt": state.prompt_tokens,
-            "completion": state.completion_tokens,
-            "total": total_tokens,
-            **({"cache_hit": state.cache_hit_tokens} if state.cache_hit_tokens > 0 else {}),
-        },
-        "tool_calls": state.tool_calls,
-        "mutation_bytes_reserved": state.mutation_budget.used,
-        "bash": state.bash_outcome.payload(),
-        "duration_seconds": round(max(0.0, time.time() - state.started), 2),
-        "mutations": state.mutations.payload(),
-        **({"workspace_evidence": collect_workspace_evidence(state.config, state.mutations.payload())} if policy is not None else {}),
-        **({"task_contract": policy.to_dict()} if policy is not None else {}),
-    }
+    for call, result in zip(batch, results):
+        append_tool_result_with_vision(state, call.id, result)
+    flush_pending_vision(state)
+    _enforce_history_budget(state.messages)
+    _checkpoint(state)
+    report_agent_progress(state, turn + 1)
+    _check_cancel(state.controls.cancel)
 
 
 def _execute_planned_tools(state: _AgentState, tool_calls, turn: int) -> None:
     _check_cancel(state.controls.cancel)
     _validate_tool_batch(state, tool_calls)
-    updates = _poll_control_messages(state.controls.poll)
-    if updates:
-        _steer_before_tools(state, tool_calls, updates)
-        return
-    for index, tool_call in enumerate(tool_calls):
+    index = 0
+    while index < len(tool_calls):
         _check_cancel(state.controls.cancel)
         updates = _poll_control_messages(state.controls.poll)
         if updates:
             _steer_before_tools(state, tool_calls[index:], updates)
             return
-        _execute_and_record_tool(state, tool_call, turn)
+        chunk_end = readonly_chunk_end(tool_calls, index)
+        if chunk_end - index > 1:
+            _execute_readonly_batch(state, tool_calls[index:chunk_end], turn)
+            index = chunk_end
+        else:
+            _execute_and_record_tool(state, tool_calls[index], turn)
+            index += 1
 
 
 def _steer_before_tools(state: _AgentState, tool_calls, updates: list[str]) -> None:
@@ -386,11 +423,11 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
     )
     if tool_call.function.name == "Bash":
         record_bash_result(state.bash_outcome, result, turn)
-    state.messages.append(
-        {"role": "tool", "tool_call_id": tool_call.id, "content": result}
-    )
+    append_tool_result_with_vision(state, tool_call.id, result)
+    flush_pending_vision(state)
     _enforce_history_budget(state.messages)
     _checkpoint(state)
+    report_agent_progress(state, turn + 1)
     _check_cancel(state.controls.cancel)
 
 

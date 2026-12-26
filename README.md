@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Python](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.10--3.13-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/PsChina/deepseek-as-subagent?style=social)](https://github.com/PsChina/deepseek-as-subagent)
 [![Glama MCP server](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent/badges/score.svg)](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent)
@@ -10,7 +10,7 @@
 [![Mentioned in Awesome MCP Servers](https://awesome.re/mentioned-badge.svg)](https://github.com/punkpeye/awesome-mcp-servers)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](https://github.com/PsChina/deepseek-as-subagent)
 
-> Run DeepSeek — or your own OpenAI-compatible local model — as a **real sub-agent** inside Claude Code / Codex CLI.
+> Run DeepSeek — or your own OpenAI-compatible local model — as a **real sub-agent** inside Claude Code / Codex CLI / Antigravity.
 > The host agent keeps the main conversation, planning, judgment, and verification.
 > The selected model gets its own agent loop for execution-heavy work.
 > Coding APIs use workspace-scoped writes and bounded trusted-host Bash; separate read-only APIs provide pure file analysis without command execution.
@@ -35,8 +35,9 @@
        Host verifies representative changes / tests
 ```
 
-Coding Bash runs on the trusted host with `cwd=workspace`; it is bounded and
-credential-isolated, but it is not an OS sandbox.
+Coding Bash defaults to bounded, credential-isolated `trusted_host` execution
+(`cwd=workspace`); set `bash_sandbox` in `config.json` (`auto`, `sandbox_exec`,
+`bwrap`, or digest-pinned `docker`) to enforce OS/container sandboxing.
 
 ### Read-only analysis delegation
 
@@ -62,15 +63,19 @@ credential-isolated, but it is not an OS sandbox.
 
 Optional Task Contracts add per-delegation tool permissions, workspace-relative
 read/write scopes, and bounded tool-call and mutation budgets through four
-explicit contract-aware entrypoints. When a contract is supplied, Bash is
-disabled; file scopes are checked at dispatch and again after canonical path
-resolution. Built-in secret-path denials cannot be removed by caller rules.
+explicit contract-aware entrypoints. When a contract is supplied, interactive
+Bash is disabled; file scopes are checked at dispatch and again after canonical
+path resolution. Built-in secret-path denials cannot be removed by caller rules.
 
 Contract-bound results include a structured handoff with policy checks,
 resource accounting, mutation digests, and host-observed workspace readback.
-This is evidence for review, not proof of functional correctness or an
-OS-level sandbox. See [Task Contracts](docs/task-contract.md) for the schema,
-entrypoints, enforcement model, and limitations.
+An optional `verification` block (`run_success_checks`, `sandbox`,
+`timeout_seconds`, `max_repair_attempts`) lets the host run declared
+`constraints.success_checks` inside the configured sandbox and feed failure
+tails back for bounded self-heal turns (`overall_status="checks_passed"`).
+Legacy contracts without `verification` remain digest-compatible and mark
+`success_checks` as `not_run`. See [Task Contracts](docs/task-contract.md) for
+the schema, entrypoints, enforcement model, and limitations.
 
 ## Quick start
 
@@ -81,7 +86,7 @@ cd deepseek-as-subagent
 ./install.sh
 ```
 
-Python 3.10–3.12 must already be installed. The installer never pipes a remote
+Python 3.10–3.13 must already be installed. The installer never pipes a remote
 bootstrap script into a shell. It installs the exact, hash-verified dependency
 set in `requirements.lock`, registers the MCP server with Claude Code, deploys
 protected generation copies of the skill + `/ds` slash command. It does not
@@ -95,8 +100,8 @@ OpenAI-compatible server does not need a DeepSeek key. Then run `claude` and
 try `/ds inspect this workspace and summarize its structure`.
 
 To upgrade, fetch and inspect an explicit tag or commit, then re-run the local
-installer. Coding always uses `trusted_host`; read-only APIs need neither Bash
-nor Docker/Podman. For
+installer. Coding defaults to `trusted_host` (configurable via `bash_sandbox`);
+read-only APIs need neither Bash nor Docker/Podman. For
 Codex or other MCP clients, see [Install](#install) below.
 
 ## How is this different from existing DeepSeek MCP servers?
@@ -111,6 +116,12 @@ and gets a result back. Token savings are end-to-end.
 ## What's in the box
 
 - **MCP server** (Python, stdio transport)
+- **True SSE streaming & live progress**: `stream` defaults to `true` on official DeepSeek endpoints (with transparent JSON fallback) and streams live thinking/responding/tool-call telemetry via MCP `report_progress` and `get_deepseek_status`'s `live_progress`
+- **Per-slot multi-provider routing & DeepSeek cost ledger**: configure `flash_base_url` / `pro_base_url` and `*_api_key_env` to pair e.g. a local Flash server with cloud Pro without leaking secrets; official DeepSeek runs report Peak/Off-Peak USD cost & prefix-cache savings
+- **Upgraded coding tools, context compaction & host diff**: `Read(numbered=true)`, atomic `Edit(edits=[...])` with near-match line hints, `Grep(ignore_case, context_lines, files_only)`, high-water-mark context compaction preserving `reasoning_content`, and host-observed `[deepseek-mcp diff]` summaries
+- **Git worktree isolation & parallel same-repo jobs**: `delegate_to_deepseek_in_worktree`, `start_deepseek_in_worktree`, `list_deepseek_worktrees`, and `remove_deepseek_worktree` run multiple coding agents concurrently on isolated `deepseek/<id>` branches without blocking the primary working tree
+- **OS/container Bash sandbox & Task Contract self-heal**: optional `bash_sandbox` (`trusted_host` | `auto` | `sandbox_exec` | `bwrap` | `docker` with digest-pinned `sandbox_docker_image`) plus opt-in Task Contract `verification.run_success_checks` and bounded `max_repair_attempts`
+- **Native multimodal image input**: attach up to 4 workspace PNG/JPEG/GIF/WebP files via `images=[...]` or let the model `Read` workspace images directly (magic-byte verified; raw base64 stripped before session persistence)
 - **Coding and read-only delegation**: `delegate_to_deepseek` / `delegate_to_deepseek_readonly`
 - **Steerable background jobs**: `start_deepseek` / `start_deepseek_readonly` plus shared controls
 - **Flash / Pro model routing**: host chooses a stable profile; users control the actual provider model IDs in config
@@ -126,10 +137,11 @@ and gets a result back. Token savings are end-to-end.
 
 ## Compatibility
 
-The four delegation entry points accept one additive optional argument,
-`model="flash" | "pro"`. Existing calls that omit it remain valid and now default
-to the Flash profile. Background-job, session-tracing/resuming, and recovery tools
-remain additive, and mutation journaling no longer blocks new delegations.
+The delegation entry points accept optional `model="flash" | "pro"` (defaulting
+to `flash`) and optional `images=["path/to/shot.png"]` (up to 4 workspace
+PNG/JPEG/GIF/WebP files). Existing calls that omit them remain valid.
+Background-job, Git worktree, session-tracing/resuming, contract, and recovery
+tools remain additive, and mutation journaling no longer blocks new delegations.
 Clients should not parse health/error text byte-for-byte because diagnostics are now more specific. Provider calls use an OpenAI-compatible Chat Completions API, including DeepSeek's [compatible endpoint](https://api-docs.deepseek.com/api/create-chat-completion/).
 Local Python module signatures are implementation details rather than a stable
 public API.
@@ -165,6 +177,10 @@ are enabled; unsafe layouts are rejected at startup.
 Both installers serialize install/uninstall transactions. A hard-killed
 installer intentionally leaves an empty fail-closed lock that must be removed
 only after confirming no installer is running.
+
+### Antigravity
+
+See [adapters/antigravity/README.md](adapters/antigravity/README.md) for stdio MCP registration, `conversation_id` isolation, and `sync-deleted` host-lifecycle configuration.
 
 ### Cursor / Cline / Claude Desktop / other MCP clients
 
@@ -220,7 +236,32 @@ the existing readonly job.
 
 If a steering message arrives after DeepSeek has planned tool calls but before a not-yet-executed tool runs, the stale tool call is skipped and DeepSeek re-plans from the new parent instruction.
 
-Only **one DeepSeek execution per canonical workspace** may run at a time, including executions started by separate MCP server processes. This lease coordinates DeepSeek MCP executions only; it cannot prevent the host agent, IDE, user, or another local process from changing the workspace. While a coding background job is running, the host should steer, query, or cancel that job rather than independently mutate the same workspace, then resume host-side edits after the job reaches a terminal state. Background job IDs and results are session-scoped; collect the result before closing the host session.
+### Parallel Git worktrees & multimodal input
+
+Only **one DeepSeek execution per canonical workspace** may run at a time,
+including executions started by separate MCP server processes. To run multiple
+coding tasks concurrently on the same Git repository—or isolate changes on a
+review branch—use the managed worktree entrypoints:
+
+```text
+delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, images=None)
+start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", images=None) -> job_id
+list_deepseek_worktrees()
+remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)
+```
+
+Worktrees live under `~/.deepseek-worktrees/` on isolated `deepseek/<id>`
+branches; removal refuses to run while an active execution lease owns that
+worktree. On any delegation entrypoint, pass `images=["ui.png"]` (up to 4
+workspace-relative PNG/JPEG/GIF/WebP files) or let the model call `Read` on a
+workspace image directly; raw base64 payloads are stripped before session
+persistence.
+
+During background runs, `get_deepseek_status(job_id)` exposes `live_progress`
+(`phase`, `reasoning_chars`, `content_chars`, `turns`, `tool_calls`, `tokens`)
+driven by SSE streaming.
+
+This lease coordinates DeepSeek MCP executions only; it cannot prevent the host agent, IDE, user, or another local process from changing the workspace. While a coding background job is running, the host should steer, query, or cancel that job rather than independently mutate the same workspace, then resume host-side edits after the job reaches a terminal state. Background job IDs and results are session-scoped; collect the result before closing the host session.
 
 ### Session tracing & continuation
 
@@ -341,10 +382,19 @@ receive.
   "pro_reasoning_effort": "high",
   "_reasoning_effort_options": ["provider-default", "none", "low", "high", "max"],
   "max_turns": 50,
+  "max_output_tokens": 16384,
+  "max_total_tokens": 1000000,
   "max_run_seconds": 18000,
+  "stream": true,
+  "bash_sandbox": "trusted_host",
   "allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
 }
 ```
+
+Optional advanced settings in `~/.deepseek-mcp/config.json`:
+- **Per-slot hybrid routing**: `flash_base_url`, `pro_base_url`, `flash_api_key_env`, `pro_api_key_env` (and POSIX-only `flash_api_key` / `pro_api_key`; forbidden on Windows). HTTP/loopback slots never inherit hosted keys.
+- **SSE streaming**: `stream` (boolean; auto-enabled on official DeepSeek endpoints, auto-disabled on generic endpoints unless explicitly set).
+- **OS/container Bash sandbox**: `bash_sandbox` (`"trusted_host"` default, `"auto"`, `"sandbox_exec"` on macOS, `"bwrap"` on Linux, or `"docker"` requiring digest-pinned `"sandbox_docker_image": "image@sha256:..."`). Fails closed if the requested backend is unavailable.
 
 `flash` and `pro` configure the provider model IDs for the two MCP profiles.
 Claude/Codex still passes only `model="flash"` or `model="pro"`.
@@ -384,8 +434,9 @@ use it only on loopback or a trusted network, and prefer HTTPS on untrusted netw
 When updating an installer-generated config, replace both reasoning effort fields
 as shown above. Generic endpoints receive no DeepSeek-specific `thinking` extension;
 explicit efforts send only `reasoning_effort`, which the server must support.
-`max_output_tokens` bounds each response (1–16384; default 16384). Lower it for
-small local context windows, leaving room for the prompt and accumulated tool history.
+`max_output_tokens` bounds each response (1–65536; default 16384). Raise it for
+heavy `high`/`max` reasoning turns; lower it for small local context windows,
+leaving room for the prompt and accumulated tool history.
 
 HTTP provider endpoints and loopback HTTPS endpoints use a dummy credential by
 default and never inherit `DEEPSEEK_API_KEY` or the stored `api_key`; this
@@ -400,9 +451,13 @@ The server must support `/v1/chat/completions` with OpenAI-compatible tool
 calling, enough context for the delegated task and tool history, and reasonably
 well-formed structured tool calls. The agent loop continues after a tool call,
 executes the selected Read / Write / Edit / Bash / Glob / Grep / NotebookEdit
-tool, and sends the result back to the model. The per-run token budget is
-1,000,000 cumulative input and output tokens across all requests, including
-re-sent history. Each request uses the greater of reported usage and a local
+tool, and sends the result back to the model. Contiguous read-only tool calls
+(`Read`, `Glob`, `Grep`) in a single turn execute in bounded parallel batches
+(up to 4 at a time), while mutations and `Bash` remain strictly serialized and
+checkpointed. The per-run token budget defaults to 1,000,000 cumulative input
+and output tokens across all requests (`max_total_tokens`, configurable 1–10,000,000),
+including re-sent history. Synchronous delegations emit best-effort MCP progress
+notifications when the client supplies a `progressToken`. Each request uses the greater of reported usage and a local
 estimate of one token per four UTF-8 JSON bytes, separately for input and output.
 The estimate includes tool schemas and excludes Unicode escape expansion; it
 is a resource-accounting fallback, not an exact tokenizer. Conversation history
@@ -453,8 +508,25 @@ to the config. It is the file-tool path boundary and the working directory for
 coding Bash; it is not an OS sandbox for trusted-host Bash.
 
 `delegate_to_deepseek` and `start_deepseek` always use full coding tools and
-bounded `trusted_host` Bash. `delegate_to_deepseek_readonly` and
-`start_deepseek_readonly` always use only Read/Glob/Grep and never expose Bash.
+bounded Bash (default `trusted_host`, or the configured `bash_sandbox`).
+`delegate_to_deepseek_readonly` and `start_deepseek_readonly` always use only
+Read/Glob/Grep and never expose Bash.
+
+For hybrid **local Flash + cloud Pro** routing, set per-slot endpoints without
+sharing hosted keys with HTTP/loopback servers:
+
+```json
+{
+  "flash": "your-local-model",
+  "flash_base_url": "http://127.0.0.1:8080/v1",
+  "flash_reasoning_effort": "provider-default",
+  "pro": "deepseek-v4-pro",
+  "pro_base_url": "https://api.deepseek.com",
+  "pro_api_key_env": "DEEPSEEK_API_KEY",
+  "pro_reasoning_effort": "high",
+  "bash_sandbox": "auto"
+}
+```
 The selected API—not a task argument or model request—freezes that capability
 for the job lifetime.
 See [SECURITY.md](SECURITY.md) for boundaries and platform limitations.
@@ -468,9 +540,9 @@ Claude Code: `./uninstall.sh`. Codex: `bash adapters/codex/uninstall.sh`.
 Each uninstaller removes only its owned host registration. Neither deletes your
 projects, DeepSeek config/API key, logs, or account.
 
-## Session durability (implementation under review)
+## Session durability (CI verified)
 
-The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Recoverable pending sessions are protected from automatic retention deletion and host-sync deletion. Ordinary delegation is blocked when its journal cleanup would remove matching evidence; reconcile first. Explicit deletion or acknowledgement remains an intentional operator action. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Windows host-deletion sync is implemented in the follow-up change, pending platform CI and real-host validation. Codex/Claude deletion requires a previous positive observation in the same local store and two complete negative scans at least 60 seconds apart. Antigravity requires an authenticated explicit not-found response. Archived, active and recovery-pending sessions are protected; unavailable stores are not deletion evidence.
+The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Recoverable pending sessions are protected from automatic retention deletion and host-sync deletion. Ordinary delegation is blocked when its journal cleanup would remove matching evidence; reconcile first. Explicit deletion or acknowledgement remains an intentional operator action. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Windows host-deletion sync passed all nine Linux, Windows, and macOS CI jobs across Python 3.10–3.12 in [CI run 48443980317](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48443980317) (`9be7ae2737b4b24f71219d61572323c9a17f652e`, 2026-12-10); actual installed host applications still require field acceptance. Codex/Claude deletion requires a previous positive observation in the same local store and two complete negative scans at least 60 seconds apart. Antigravity requires an authenticated explicit not-found response. Archived, active and recovery-pending sessions are protected; unavailable stores are not deletion evidence.
 
 See [SQLite evaluation and recovery design](docs/session-consistency-evaluation.md). Native locks and the existing file format are preferred for the current production path; the SQLite experiment is not a transcript backend. Recovery is explicit continuation with a new task budget, not automatic exact-once resumption of arbitrary Bash commands.
 

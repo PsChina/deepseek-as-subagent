@@ -12,18 +12,25 @@ own agent loop inside the configured workspace.
 ### API reference and selection
 
 - `ping()` — check server availability.
-- `delegate_to_deepseek(task, context="")` — wait for full coding to finish;
+- `delegate_to_deepseek(task, context="", model="flash", images=None)` — wait for full coding to finish;
   it cannot be steered, queried, or cancelled while running.
-- `delegate_to_deepseek_readonly(task, context="")` — wait for Read/Glob/Grep
+- `delegate_to_deepseek_readonly(task, context="", model="flash", images=None)` — wait for Read/Glob/Grep
   analysis only; no Bash or workspace mutation, and no background controls.
-- `start_deepseek(task, context="")` / `start_deepseek_readonly(task, context="")`
+- `start_deepseek(task, context="", model="flash", images=None)` / `start_deepseek_readonly(task, context="", model="flash", images=None)`
   — start coding/read-only background work and return `job_id`.
-- `get_deepseek_status(job_id)` / `get_deepseek_result(job_id)` — read job state
+- `delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, images=None)` /
+  `start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", images=None)`
+  — run isolated Git worktree coding tasks (`deepseek/<id>`) concurrently against the same repo.
+- `list_deepseek_worktrees()` / `remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)`
+  — inspect managed worktree diff/status or remove finished worktrees (and optionally their branches).
+- `get_deepseek_status(job_id)` / `get_deepseek_result(job_id)` — read job state (with `live_progress`)
   or final result.
 - `send_deepseek_message(job_id, message)` / `cancel_deepseek(job_id)` — steer
   or cancel a background job.
 - `get_deepseek_recovery()` / `acknowledge_deepseek_mutations(transaction_ids)`
   — inspect and acknowledge exact reviewed coding-mutation records.
+- `reconcile_deepseek_session(session_id, expected_revision)` — resolve a pending
+  checkpoint effect before resuming; never replay the tool to infer its outcome.
 - `list_deepseek_sessions(limit=20, conversation_id="", label="", include_other=False)` /
   `get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)`
   — list recent sessions (read-only, current conversation by default) or trace
@@ -33,6 +40,12 @@ own agent loop inside the configured workspace.
   — continue a finished or stopped coding/readonly session (capability-pinned).
 - `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)`
   — explicitly delete stored sessions when requested by the user (supports `dry_run`).
+
+`model` is exactly `"flash"` (default, `deepseek-flash` → DeepSeek-V4.1-Flash-1214)
+or `"pro"` (`deepseek-v4-pro` → DeepSeek-V4-Pro-0813, kept independent after
+DeepSeek reverted its earlier Flash routing plan). Use `flash` for ordinary
+work and `pro` for complex debugging, architecture, high-failure-cost changes,
+or escalation after a failed Flash attempt.
 
 `task` gives the goal and acceptance criteria; optional `context` gives paths,
 constraints, and conventions. `job_id` comes from `start_*`; `message` is an
@@ -46,8 +59,9 @@ capabilities: a readonly job that later needs a command or mutation must be
 cancelled or finished, then replaced with a new coding job.
 
 One DeepSeek execution may run per canonical workspace across both API types and
-across MCP server processes. Background jobs and their IDs are scoped to the
-current MCP session.
+across MCP server processes; use `*_in_worktree` to run multiple isolated coding
+jobs concurrently on the same Git repository. Background jobs and their IDs are
+scoped to the current MCP session.
 
 `Write`, `Edit`, and `NotebookEdit` mutations are durably journaled before
 commit. Trusted-host Bash runs outside that journal and can change workspace

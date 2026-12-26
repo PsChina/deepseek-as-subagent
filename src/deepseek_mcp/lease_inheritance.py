@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
+
+_CREATE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -23,24 +26,25 @@ class ChildLeaseAnchor:
         import msvcrt
         from ctypes import wintypes
 
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_current_process = kernel.GetCurrentProcess
-        get_current_process.argtypes = ()
-        get_current_process.restype = wintypes.HANDLE
-        current_process = get_current_process()
-        duplicate = kernel.DuplicateHandle
-        duplicate.argtypes = (
-            wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
-            ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL,
-            wintypes.DWORD,
-        )
-        duplicate.restype = wintypes.BOOL
-        inherited = wintypes.HANDLE()
-        if not duplicate(
-            current_process, msvcrt.get_osfhandle(descriptor), current_process,
-            ctypes.byref(inherited), 0, True, 0x2,
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
+        with _CREATE_LOCK:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_current_process = kernel.GetCurrentProcess
+            get_current_process.argtypes = ()
+            get_current_process.restype = wintypes.HANDLE
+            current_process = get_current_process()
+            duplicate = kernel.DuplicateHandle
+            duplicate.argtypes = (
+                wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL,
+                wintypes.DWORD,
+            )
+            duplicate.restype = wintypes.BOOL
+            inherited = wintypes.HANDLE()
+            if not duplicate(
+                current_process, msvcrt.get_osfhandle(descriptor), current_process,
+                ctypes.byref(inherited), 0, True, 0x2,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
         startup = subprocess.STARTUPINFO()
         startup.lpAttributeList = {"handle_list": [int(inherited.value)]}
         return cls(startup, int(inherited.value))

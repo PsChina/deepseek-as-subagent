@@ -37,9 +37,11 @@ from .session_runner import ORIGIN, active_session_ids, append_session_hint, mak
 from .tool_extensions import register_extension_tools
 from .execution_profile import CODING_PROFILE, READONLY_PROFILE, ExecutionProfile, configure_delegation
 from .host_instructions import HOST_INSTRUCTIONS as _HOST_INSTRUCTIONS
+from .mcp_progress import PROGRESS_REPORTER, ProgressReporter, has_progress_token, wait_with_progress
 from .job_manager import DeepSeekJobManager, JobBusy, JobError, validate_delegation_input
 from .model_selection import ModelChoice, resolve_profile
 from .private_logging import PrivateBoundedLogStream
+from .provider_routing import apply_slot_routing
 from .result_format import format_sync_result as _format_sync_result
 from .process_hardening import disable_core_dumps
 from .transaction_recovery import TransactionRecoveryError, acknowledge_with_lease, load_recovery_config, query_with_lease
@@ -148,8 +150,9 @@ def ping() -> str:
         cfg = Config.load()
         ws_short = _shorten_path(cfg.workspace)
         tools = ",".join(cfg.allowed_tools)
+        sandbox_tag = f", sandbox={cfg.bash_sandbox}" if cfg.bash_sandbox != "trusted_host" else ""
         config_status = (
-            f"workspace={ws_short} (workspace-scoped file tools; Bash runs on host), "
+            f"workspace={ws_short} (workspace-scoped file tools; Bash runs on host{sandbox_tag}), "
             f"flash={cfg.flash_model}/{cfg.flash_reasoning_effort}, "
             f"pro={cfg.pro_model}/{cfg.pro_reasoning_effort}, tools={tools}"
         )
@@ -179,15 +182,12 @@ def acknowledge_deepseek_mutations(transaction_ids: list[str]) -> str:
 
 
 def _shorten_path(p: Path) -> str:
-    """Shorten long paths for compact ping output."""
     s = str(p)
     home = str(Path.home())
     if s.startswith(home):
         s = "~" + s[len(home):]
-    if len(s) > 60:
-        parts = s.split("/")
-        if len(parts) > 4:
-            s = "/".join(parts[:2] + ["..."] + parts[-2:])
+    if len(s) > 60 and len(parts := s.split("/")) > 4:
+        return "/".join(parts[:2] + ["..."] + parts[-2:])
     return s
 
 
@@ -210,6 +210,7 @@ def _load_config(profile: ExecutionProfile = CODING_PROFILE, model: ModelChoice 
             flash_effort=config.flash_reasoning_effort,
             pro_effort=config.pro_reasoning_effort,
         )
+        apply_slot_routing(config, model)
         return config
     except JobError:
         raise
@@ -227,18 +228,21 @@ def _consume_cancelled_worker(worker: asyncio.Task) -> None:
     except BaseException:
         pass
 
-async def _run_sync_cancellable(full_task: str, config: Config) -> dict:
+async def _run_sync_cancellable(
+    full_task: str, config: Config, ctx: Context | None = None,
+    *, images: list[str] | None = None, worktree_info=None,
+) -> dict:
     cancel_event = Event()
+    reporter = ProgressReporter(config.max_turns) if has_progress_token(ctx) else None
+    token = PROGRESS_REPORTER.set(reporter) if reporter is not None else None
+    extra = {k: v for k, v in (("images", images), ("worktree_info", worktree_info)) if v is not None}
     worker = asyncio.create_task(
-        asyncio.to_thread(
-            job_manager.run_sync,
-            full_task,
-            config,
-            cancel_event,
-        )
+        asyncio.to_thread(job_manager.run_sync, full_task, config, cancel_event, **extra)
     )
     worker.add_done_callback(_consume_cancelled_worker)
     try:
+        if reporter is not None:
+            return await wait_with_progress(worker, ctx, reporter)
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         cancel_event.set()
@@ -258,10 +262,17 @@ async def _run_sync_cancellable(full_task: str, config: Config) -> dict:
                 )
                 raise MutationOutcomeCancelled(message, tuple(records)) from None
         raise
+    finally:
+        if token is not None:
+            PROGRESS_REPORTER.reset(token)
 
-async def _delegate_with_config(full_task: str, config: Config, task_len: int) -> str:
+async def _delegate_with_config(
+    full_task: str, config: Config, task_len: int, ctx: Context | None = None,
+    *, images: list[str] | None = None, worktree_info=None,
+) -> str:
     try:
-        result = await _run_sync_cancellable(full_task, config)
+        extra = {k: v for k, v in (("images", images), ("worktree_info", worktree_info)) if v is not None}
+        result = await _run_sync_cancellable(full_task, config, ctx, **extra) if extra else await _run_sync_cancellable(full_task, config, ctx)
     except JobBusy as e:
         return f"ERROR: DeepSeek execution busy: {e}"
     except JobError as e:
@@ -288,7 +299,8 @@ async def _delegate_with_config(full_task: str, config: Config, task_len: int) -
 
 async def _delegate(
     task: str, context: str, profile: ExecutionProfile, model: ModelChoice,
-    contract: dict | None = None, conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    contract: dict | None = None, conversation_id: str = "", label: str = "",
+    ctx: Context | None = None, images: list[str] | None = None,
 ) -> str:
     try:
         config, full_task = _prepare_sync_request(task, context, profile, model, contract)
@@ -296,7 +308,7 @@ async def _delegate(
         return str(e)
     token = ORIGIN.set(make_origin(conversation_id, label, ctx, model_choice=model)) if ORIGIN.get() is None else None
     try:
-        return await _delegate_with_config(full_task, config, len(task))
+        return await _delegate_with_config(full_task, config, len(task), ctx, images=images)
     finally:
         if token is not None:
             ORIGIN.reset(token)
@@ -304,18 +316,20 @@ async def _delegate(
 @mcp.tool(annotations=_AGENT_EXECUTION)
 async def delegate_to_deepseek(
     task: str, context: str = "", model: ModelChoice = "flash",
-    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    conversation_id: str = "", label: str = "", images: list[str] | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Run a full coding delegation; Flash is default, Pro is for hard tasks."""
-    return await _delegate(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx)
+    return await _delegate(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx, images)
 
 @mcp.tool(annotations=_READONLY_AGENT_EXECUTION)
 async def delegate_to_deepseek_readonly(
     task: str, context: str = "", model: ModelChoice = "flash",
-    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    conversation_id: str = "", label: str = "", images: list[str] | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Run pure file analysis; Flash is default, Pro is for hard tasks."""
-    return await _delegate(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx)
+    return await _delegate(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx, images)
 
 
 def _prepare_sync_request(task: str, context: str, profile: ExecutionProfile, model: ModelChoice = "flash", contract: dict | None = None) -> tuple[Config, str]:
@@ -334,33 +348,26 @@ def _prepare_sync_request(task: str, context: str, profile: ExecutionProfile, mo
         full_task = _build_full_task(task, context)
     except JobError as error:
         raise JobError(f"ERROR: invalid DeepSeek delegation input: {error}") from None
-    logger.info(
-        "delegate_to_deepseek invoked. model=%s task length=%d, context length=%d",
-        model,
-        len(task),
-        len(context),
-    )
+    logger.info("delegate_to_deepseek invoked. model=%s task=%d ctx=%d", model, len(task), len(context))
     return config, full_task
 
 
 def _log_sync_completion(result: dict) -> None:
     logger.info(
-        "delegate_to_deepseek done. turns=%d tool_calls=%d tokens=%d duration=%.2fs",
-        result["turns_used"],
-        result["tool_calls"],
-        result["tokens"]["total"],
-        result["duration_seconds"],
+        "delegate_to_deepseek done. turns=%d tools=%d tokens=%d duration=%.2fs",
+        result["turns_used"], result["tool_calls"], result["tokens"]["total"], result["duration_seconds"],
     )
 
 
 def _start_delegation(
     task: str, context: str, profile: ExecutionProfile, model: ModelChoice,
-    contract: dict | None = None, conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    contract: dict | None = None, conversation_id: str = "", label: str = "",
+    ctx: Context | None = None, images: list[str] | None = None,
 ) -> str:
     token = ORIGIN.set(make_origin(conversation_id, label, ctx, model_choice=model)) if ORIGIN.get() is None else None
     try:
         config = _load_config(profile, model) if contract is None else _load_config(profile, model, contract)
-        payload = job_manager.start(task, context, config)
+        payload = job_manager.start(task, context, config, images=images) if images else job_manager.start(task, context, config)
     except JobError as e:
         return _json({"ok": False, "error": str(e)})
     finally:
@@ -372,18 +379,20 @@ def _start_delegation(
 @mcp.tool(annotations=_AGENT_EXECUTION)
 def start_deepseek(
     task: str, context: str = "", model: ModelChoice = "flash",
-    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    conversation_id: str = "", label: str = "", images: list[str] | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Start a coding job; Flash is default, Pro is for hard tasks."""
-    return _start_delegation(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx)
+    return _start_delegation(task, context, CODING_PROFILE, model, None, conversation_id, label, ctx, images)
 
 @mcp.tool(annotations=_READONLY_AGENT_EXECUTION)
 def start_deepseek_readonly(
     task: str, context: str = "", model: ModelChoice = "flash",
-    conversation_id: str = "", label: str = "", ctx: Context | None = None,
+    conversation_id: str = "", label: str = "", images: list[str] | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Start a read-only job; Flash is default, Pro is for hard tasks."""
-    return _start_delegation(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx)
+    return _start_delegation(task, context, READONLY_PROFILE, model, None, conversation_id, label, ctx, images)
 
 @mcp.tool(annotations=_READ_ONLY)
 def get_deepseek_status(job_id: str) -> str:
@@ -396,11 +405,7 @@ def get_deepseek_status(job_id: str) -> str:
 
 @mcp.tool(annotations=_AGENT_CONTROL)
 def send_deepseek_message(job_id: str, message: str) -> str:
-    """Queue a steering instruction for a running DeepSeek background job.
-
-    The instruction is consumed at the next safe point between model/tool
-    operations. It does not replace an already in-flight model request/tool.
-    """
+    """Queue a steering instruction for a running DeepSeek background job."""
     try:
         payload = job_manager.send_message(job_id, message)
     except JobError as e:
@@ -410,11 +415,7 @@ def send_deepseek_message(job_id: str, message: str) -> str:
 
 @mcp.tool(annotations=_LOCAL_CANCELLATION)
 def cancel_deepseek(job_id: str) -> str:
-    """Request cancellation of a running DeepSeek background job.
-
-    Cancellation terminates an in-flight provider request or local tool
-    subprocess. An accepted request wins before result commit.
-    """
+    """Request cancellation of a running DeepSeek background job."""
     try:
         payload = job_manager.cancel(job_id)
     except JobError as e:
@@ -429,20 +430,15 @@ def get_deepseek_result(job_id: str) -> str:
         payload, usage_record = job_manager.result_with_usage_claim(job_id)
     except JobError as e:
         return _json({"ok": False, "error": str(e)})
-
     result = payload.get("result")
     if payload.get("ready") and payload.get("status") == "completed" and result:
         logger.info(
             "Background DeepSeek job %s completed. turns=%d tools=%d tokens=%d",
-            job_id,
-            result["turns_used"],
-            result["tool_calls"],
-            result["tokens"]["total"],
+            job_id, result["turns_used"], result["tool_calls"], result["tokens"]["total"],
         )
         if usage_record:
             task_length, usage_result = usage_record
-            persisted = _record_usage(task_length, usage_result)
-            job_manager.finish_usage_record(job_id, persisted)
+            job_manager.finish_usage_record(job_id, _record_usage(task_length, usage_result))
     return _json({"ok": True, **payload})
 
 
@@ -453,12 +449,14 @@ def _record_usage(task_length: int, result: dict) -> bool:
         _, usage_log = _prepare_private_log_dir()
         stream = PrivateBoundedLogStream(usage_log, rotate_on_full=True)
         try:
+            cost = result.get("cost")
+            cost_suffix = f"  cost=${cost['estimated_usd']:.4f}" if isinstance(cost, dict) and isinstance(cost.get("estimated_usd"), (int, float)) else ""
             record = (
                 f"{result['duration_seconds']:.1f}s  "
                 f"turns={result['turns_used']:>2}  "
                 f"tools={result['tool_calls']:>2}  "
                 f"tokens={result['tokens']['total']:>6}  "
-                f"task_chars={task_length}\n"
+                f"task_chars={task_length}{cost_suffix}\n"
             )
             return stream.write(record) == len(record)
         finally:
@@ -467,7 +465,11 @@ def _record_usage(task_length: int, result: dict) -> bool:
         return False
 
 
-register_extension_tools(mcp, _delegate, _start_delegation, CODING_PROFILE, READONLY_PROFILE, _AGENT_EXECUTION, _READONLY_AGENT_EXECUTION)
+register_extension_tools(
+    mcp, _delegate, _start_delegation, CODING_PROFILE, READONLY_PROFILE, _AGENT_EXECUTION, _READONLY_AGENT_EXECUTION,
+    delegate_with_config=_delegate_with_config, prepare_sync_request=_prepare_sync_request,
+    load_config=_load_config, job_manager=job_manager, origin_ctx=ORIGIN, make_origin=make_origin,
+)
 
 
 def main() -> None:

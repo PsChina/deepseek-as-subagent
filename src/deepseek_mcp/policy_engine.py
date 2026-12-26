@@ -4,10 +4,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .contract_verifier import ContractVerificationConfig
 from .resource_budget import MAX_MUTATION_BYTES_PER_RUN, MAX_TOOL_CALLS_PER_RUN
 from .task_contract import (
     DEFAULT_DENY_PATHS, KNOWN_TOOLS, MAX_LIST_ITEMS, MUTATION_TOOLS, READ_ONLY_INTENTS,
-    TaskContract, validate_path_patterns,
+    TaskContract, _parse_verification, validate_path_patterns,
 )
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
@@ -82,9 +83,10 @@ class EffectivePolicy:
     success_checks: tuple[str, ...]
     expected_outputs: tuple[str, ...]
     contract_hash: str
+    verification: ContractVerificationConfig | None = None
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "allowed_tools": list(self.allowed_tools),
             "read_paths": list(self.read_paths),
             "write_paths": list(self.write_paths),
@@ -97,6 +99,9 @@ class EffectivePolicy:
             "expected_outputs": list(self.expected_outputs),
             "contract_hash": self.contract_hash,
         }
+        if self.verification is not None:
+            payload["verification"] = self.verification.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> "EffectivePolicy":
@@ -106,11 +111,12 @@ class EffectivePolicy:
         read_paths, write_paths, deny_paths = _policy_paths(value)
         intent = _policy_intent(value, allowed, write_paths)
         max_calls, max_bytes = _policy_limits(value)
+        verification = _parse_verification(value)
         return cls(
             allowed, read_paths, write_paths, deny_paths, max_calls, max_bytes,
             intent, _policy_text(value, "must_not_change"),
             _policy_text(value, "success_checks"), _policy_text(value, "expected_outputs"),
-            _policy_hash(value),
+            _policy_hash(value), verification,
         )
 
     def prompt_instructions(self) -> str:
@@ -147,7 +153,7 @@ def compile_task_policy(contract: TaskContract, profile_tools: list[str]) -> Eff
         min(contract.max_tool_calls, MAX_TOOL_CALLS_PER_RUN),
         min(contract.max_mutation_bytes, MAX_MUTATION_BYTES_PER_RUN),
         contract.intent, contract.must_not_change, contract.success_checks,
-        contract.expected_outputs, contract.digest(),
+        contract.expected_outputs, contract.digest(), contract.verification,
     )
 
 

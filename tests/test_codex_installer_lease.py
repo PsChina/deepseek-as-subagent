@@ -35,7 +35,9 @@ class CodexInstallerLeaseTests(unittest.TestCase):
         self.wrong_registration = False
         self.double_signal_action = ""
         self.codex = self.fake_bin / "codex"
-        self.python = self.fake_bin / "python3.12"
+        self.python = self.fake_bin / "python3.13"
+        for alias in ("python3.12", "python3.11", "python3.10"):
+            (self.fake_bin / alias).symlink_to(self.python)
         self._write_executable(self.codex, "#!/usr/bin/env bash\nexit 0\n")
         self._write_executable(
             self.python,

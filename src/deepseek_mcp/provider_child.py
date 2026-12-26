@@ -18,6 +18,7 @@ from .provider_settings import (
     is_deepseek_endpoint,
     validate_max_output_tokens,
 )
+from .provider_sse import read_completion_response
 
 os.environ.pop("OPENAI_LOG", None)
 
@@ -139,26 +140,20 @@ def _request_arguments(
             arguments["reasoning_effort"] = effort
     if tools:
         arguments["tools"] = tools
+    if settings.get("stream"):
+        arguments["stream"] = True
+        arguments["stream_options"] = {"include_usage": True}
     return arguments
 
 
-def _streaming_completion(client: OpenAI, arguments: dict[str, Any]) -> dict:
-    chunks: list[bytes] = []
-    total = 0
+def _streaming_completion(
+    client: OpenAI,
+    arguments: dict[str, Any],
+    on_progress=None,
+) -> dict:
     create = client.chat.completions.with_streaming_response.create
     with create(**arguments) as response:
-        encoding = response.headers.get("content-encoding", "identity")
-        if encoding.strip().lower() not in ("", "identity"):
-            raise ValueError("encoded provider responses are not accepted")
-        for chunk in response.iter_bytes():
-            total += len(chunk)
-            if total > MAX_API_RESPONSE_BYTES:
-                raise ValueError("provider response exceeded its hard limit")
-            chunks.append(chunk)
-    payload = json.loads(b"".join(chunks))
-    if not isinstance(payload, dict):
-        raise ValueError("provider response is not an object")
-    return payload
+        return read_completion_response(response, MAX_API_RESPONSE_BYTES, on_progress)
 
 
 def execute_request(
@@ -166,6 +161,7 @@ def execute_request(
     messages: list[dict],
     tools: list[dict],
     request_timeout: float,
+    on_progress=None,
 ) -> dict:
     """Return a JSON-safe, redacted response envelope for the parent process."""
     client: OpenAI | None = None
@@ -180,7 +176,7 @@ def execute_request(
             http_client=http_client,
         )
         response = _streaming_completion(
-            client, _request_arguments(settings, messages, tools)
+            client, _request_arguments(settings, messages, tools), on_progress,
         )
         return {"kind": "ok", "response": response}
     except APIError as error:
@@ -234,10 +230,22 @@ def _read_payload() -> tuple[dict[str, Any], list[dict], list[dict]]:
     return settings, messages, tools
 
 
+def _write_progress(event: dict) -> None:
+    encoded = json.dumps(event, separators=(",", ":"), ensure_ascii=True).encode("utf-8") + b"\n"
+    if len(encoded) > 1024:
+        return
+    view = memoryview(encoded)
+    while view:
+        written = os.write(1, view)
+        if written <= 0:
+            return
+        view = view[written:]
+
+
 def _write_payload(payload: dict) -> None:
-    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
     if len(encoded) > MAX_RESPONSE_BYTES:
-        encoded = b'{"kind":"error","summary":"category=client","retryable":false}'
+        encoded = b'{"kind":"error","summary":"category=client","retryable":false}\n'
     view = memoryview(encoded)
     while view:
         written = os.write(1, view)
@@ -271,7 +279,8 @@ def main() -> None:
     watchdog.start()
     try:
         settings, messages, tools = _read_payload()
-        _write_payload(execute_request(settings, messages, tools, timeout))
+        progress_cb = _write_progress if settings.get("stream") else None
+        _write_payload(execute_request(settings, messages, tools, timeout, progress_cb))
     except BaseException:
         try:
             _write_payload(

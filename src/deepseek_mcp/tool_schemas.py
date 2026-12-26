@@ -11,13 +11,17 @@ _TRUSTED_HOST_BASH = (
 TOOL_SCHEMAS = {
     "Read": {
         "name": "Read",
-        "description": "Read a bounded UTF-8 text file. Use this before editing.",
+        "description": (
+            "Read a bounded UTF-8 text file or workspace image (PNG/JPEG/GIF/WebP). "
+            "Pass numbered=true to include 1-indexed line numbers and total line counts."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path within workspace."},
                 "offset": {"type": "integer", "description": "Starting line, 0-indexed."},
                 "limit": {"type": "integer", "description": "Number of lines to read."},
+                "numbered": {"type": "boolean", "description": "Prefix lines with 1-indexed line numbers."},
             },
             "required": ["path"],
         },
@@ -39,16 +43,33 @@ TOOL_SCHEMAS = {
     },
     "Edit": {
         "name": "Edit",
-        "description": "Replace exact text in a bounded workspace file.",
+        "description": (
+            "Atomically replace exact text in a bounded workspace file. "
+            "Pass old_string/new_string for one edit, or edits=[{old_string, new_string, replace_all?}, ...] "
+            "to apply multiple edits in one atomic commit."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "old_string": {"type": "string", "description": "Exact text to find."},
-                "new_string": {"type": "string", "description": "Replacement text."},
+                "old_string": {"type": "string", "description": "Exact text to find (single edit)."},
+                "new_string": {"type": "string", "description": "Replacement text (single edit)."},
                 "replace_all": {"type": "boolean", "description": "Replace every match."},
+                "edits": {
+                    "type": "array",
+                    "description": "Atomic batch of edits applied sequentially to this file.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                        },
+                        "required": ["old_string", "new_string"],
+                    },
+                },
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["path"],
         },
     },
     "Bash": {
@@ -97,6 +118,9 @@ TOOL_SCHEMAS = {
                 "path": {"type": "string", "description": "Optional base directory."},
                 "glob": {"type": "string", "description": "File glob filter."},
                 "max_matches": {"type": "integer", "description": "Result limit."},
+                "ignore_case": {"type": "boolean", "description": "Case-insensitive regex search."},
+                "context_lines": {"type": "integer", "description": "Surrounding context lines (0-10)."},
+                "files_only": {"type": "boolean", "description": "List matching file paths and counts only."},
             },
             "required": ["pattern"],
         },

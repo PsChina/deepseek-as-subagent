@@ -69,12 +69,27 @@ def _disk_status(meta: dict) -> str:
     return str(meta.get("status"))
 
 
+def _content_to_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            parts.append(item["text"])
+        elif isinstance(item, dict) and item.get("type") == "image_url":
+            parts.append("[image]")
+    return "\n".join(parts)
+
+
 def _format_one_message(index: int, message: dict, char_cap: int) -> dict:
     item: dict = {"index": index, "role": message.get("role")}
     if item["role"] == "tool" and isinstance(message.get("tool_call_id"), str):
         item["tool_call_id"] = message["tool_call_id"]
-    if isinstance(message.get("content"), str) and message["content"]:
-        item["content"] = clip_text(message["content"], char_cap)
+    text = _content_to_text(message.get("content"))
+    if text:
+        item["content"] = clip_text(text, char_cap)
     calls = [
         {"name": call.get("function", {}).get("name"),
          "arguments": clip_text(str(call.get("function", {}).get("arguments", "")), char_cap)}

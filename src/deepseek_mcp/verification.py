@@ -205,24 +205,65 @@ def _verify_resource_limits(
     return overall, [risk for risk in (tool_risk, byte_risk) if risk is not None]
 
 
+def _evaluate_success_checks(
+    contract: dict, check_results: object,
+) -> tuple[list[dict], str, list[str]]:
+    declared = _string_items(contract.get("success_checks"))
+    if not declared:
+        return [], "not_applicable", []
+    by_name: dict[str, dict] = {}
+    if isinstance(check_results, list):
+        for item in check_results:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                by_name[item["name"]] = item
+    checks: list[dict] = []
+    statuses: set[str] = set()
+    for name in declared:
+        observed = by_name.get(name)
+        if observed is None:
+            checks.append({"name": name, "status": "not_run", "evidence": None})
+            statuses.add("not_run")
+            continue
+        status = str(observed.get("status") or "not_run")
+        statuses.add(status)
+        checks.append({
+            "name": name,
+            "status": status,
+            "evidence": {
+                "exit_code": observed.get("exit_code"),
+                "duration_ms": observed.get("duration_ms"),
+                "sandbox": observed.get("sandbox"),
+            },
+        })
+    if statuses == {"passed"}:
+        return checks, "passed", []
+    if statuses.intersection({"failed", "timed_out"}):
+        return checks, "failed", ["one or more declared success checks failed"]
+    return checks, "partial", ["declared success checks have not been executed"]
+
+
 def _overall_verification_status(
     policy: str, resources: str, workspace: str, integrity: str,
-    checks: list, semantic: list, outputs: list,
+    check_status: str, semantic: list, outputs: list,
 ) -> str:
-    if policy == "failed" or resources == "failed" or workspace == "failed":
+    if policy == "failed" or resources == "failed" or workspace == "failed" or check_status == "failed":
         return "failed"
     if (
         policy != "passed" or resources != "passed"
         or workspace in {"changed", "not_verifiable"}
         or integrity in {"failed", "uncertain", "not_verifiable"}
-        or checks or semantic or outputs
+        or check_status == "partial" or semantic or outputs
     ):
         return "partial"
-    return "policy_verified"
+    return "checks_passed" if check_status == "passed" else "policy_verified"
 
 
-def verify_execution_record(contract: dict, mutations: object, bash_executions: object = 0, tool_calls: object = None, mutation_bytes_reserved: object = None, workspace_evidence: object = None) -> dict:
-    """Verify path-policy compliance and mutation evidence; never infer test success."""
+def verify_execution_record(
+    contract: dict, mutations: object, bash_executions: object = 0,
+    tool_calls: object = None, mutation_bytes_reserved: object = None,
+    workspace_evidence: object = None, check_results: object = None,
+) -> dict:
+    """Verify path-policy compliance, mutation evidence, and host-executed checks."""
     policy_status, integrity_status, risks = _verify_mutations(contract, mutations, bash_executions)
     resource_status, resource_risks = _verify_resource_limits(
         contract, tool_calls, mutation_bytes_reserved
@@ -230,22 +271,21 @@ def verify_execution_record(contract: dict, mutations: object, bash_executions: 
     risks.extend(resource_risks)
     workspace_status, workspace_risks = _verify_workspace_evidence(mutations, workspace_evidence)
     risks.extend(workspace_risks)
-    checks = [{"name": name, "status": "not_run", "evidence": None}
-              for name in _string_items(contract.get("success_checks"))]
+    checks, check_status, check_risks = _evaluate_success_checks(contract, check_results)
+    risks.extend(check_risks)
     semantic = [{"constraint": name, "status": "not_verified"}
                 for name in _string_items(contract.get("must_not_change"))]
     outputs = [{"name": name, "status": "not_validated"}
                for name in _string_items(contract.get("expected_outputs"))]
-    if checks:
-        risks.append("declared success checks have not been executed")
     if semantic:
         risks.append("semantic constraints require independent review")
     if outputs:
         risks.append("expected outputs have not been independently validated")
-    risks.append("functional correctness has not been independently verified")
+    if check_status != "passed":
+        risks.append("functional correctness has not been independently verified")
     overall = _overall_verification_status(
         policy_status, resource_status, workspace_status, integrity_status,
-        checks, semantic, outputs,
+        check_status, semantic, outputs,
     )
     return {
         "policy_compliance": policy_status,
@@ -257,6 +297,6 @@ def verify_execution_record(contract: dict, mutations: object, bash_executions: 
         "expected_outputs": outputs,
         "overall_status": overall,
         "risks": risks,
-        "functional_correctness": "not_independently_verified",
+        "functional_correctness": "checks_passed" if check_status == "passed" else "not_independently_verified",
         "needs_review": True,
     }

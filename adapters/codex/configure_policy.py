@@ -30,11 +30,16 @@ EXPOSED_TOOLS = [
     "resume_deepseek",
     "resume_deepseek_readonly",
     "delete_deepseek_sessions",
+    "delegate_to_deepseek_in_worktree",
+    "start_deepseek_in_worktree",
+    "list_deepseek_worktrees",
+    "remove_deepseek_worktree",
 ]
 EXECUTION_TOOLS = frozenset({
     "delegate_to_deepseek", "delegate_to_deepseek_readonly",
     "start_deepseek", "start_deepseek_readonly",
     "resume_deepseek", "resume_deepseek_readonly",
+    "delegate_to_deepseek_in_worktree", "start_deepseek_in_worktree",
 })
 RECOVERY_TOOLS = ("get_deepseek_recovery", "acknowledge_deepseek_mutations")
 FORWARDED_ENV_VARS = [

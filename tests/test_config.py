@@ -388,7 +388,11 @@ class ConfigTests(unittest.TestCase):
             data = {"workspace": tmpdir, "allowed_tools": ["Read"],
                     "max_output_tokens": 512}
             self.assertEqual(Config._from_data(data, "local").max_output_tokens, 512)
-            for value in (True, None, "512", 0, -1, 16385):
+            self.assertEqual(
+                Config._from_data({**data, "max_output_tokens": 65536}, "local").max_output_tokens,
+                65536,
+            )
+            for value in (True, None, "512", 0, -1, 65537):
                 with self.subTest(value=value), self.assertRaisesRegex(
                     RuntimeError, "max_output_tokens"
                 ):

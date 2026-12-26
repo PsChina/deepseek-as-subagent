@@ -670,6 +670,10 @@ server._record_usage(1, {
             "delegate_to_deepseek_readonly_with_contract": (True, False, False, True),
             "start_deepseek_with_contract": (False, True, False, True),
             "start_deepseek_readonly_with_contract": (True, False, False, True),
+            "delegate_to_deepseek_in_worktree": (False, True, False, True),
+            "start_deepseek_in_worktree": (False, True, False, True),
+            "list_deepseek_worktrees": (True, False, True, False),
+            "remove_deepseek_worktree": (False, True, True, False),
         }
 
         self.assertEqual(set(tools), set(expected))
@@ -694,6 +698,8 @@ server._record_usage(1, {
         self.assertIn("success_checks", schema)
         self.assertIn("max_tool_calls", schema)
         self.assertIn("max_mutation_bytes", schema)
+        self.assertIn("run_success_checks", schema)
+        self.assertIn("max_repair_attempts", schema)
 
     def test_public_tool_schemas_add_only_flash_pro_model_selector(self) -> None:
         tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
@@ -711,6 +717,14 @@ server._record_usage(1, {
             "enum": ["flash", "pro"],
             "title": "Model",
             "type": "string",
+        }
+        images_schema = {
+            "anyOf": [
+                {"items": {"type": "string"}, "type": "array"},
+                {"type": "null"},
+            ],
+            "default": None,
+            "title": "Images",
         }
         for name in (
             "delegate_to_deepseek",
@@ -739,6 +753,7 @@ server._record_usage(1, {
                             "title": "Label",
                             "type": "string",
                         },
+                        "images": images_schema,
                     },
                     "required": ["task"],
                     "title": f"{name}Arguments",

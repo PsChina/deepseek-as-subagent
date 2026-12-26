@@ -9,6 +9,7 @@ import signal
 import subprocess
 import threading
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field
 
 from .child_runtime import (
@@ -32,6 +33,7 @@ from .provider_response import (
     ProviderRetryableResponseError,
 )
 from .hard_deadline import Deadline, limited, remaining
+from .mcp_progress import report_stream_progress
 
 PROCESS_STOP_SECONDS = 2.0
 CONTROL_CHECK_SECONDS = 0.05
@@ -229,6 +231,8 @@ def _encoded_request(config, messages: list[dict], tools: list[dict]) -> bytes:
     reasoning_effort = getattr(config, "reasoning_effort", None)
     if reasoning_effort not in (None, "provider-default"):
         settings["reasoning_effort"] = reasoning_effort
+    if getattr(config, "stream", False):
+        settings["stream"] = True
     payload = {
         "settings": settings,
         "messages": messages,
@@ -246,15 +250,55 @@ def _encoded_request(config, messages: list[dict], tools: list[dict]) -> bytes:
     return bytes(output)
 
 
+def _write_stdin_async(pipe, request: bytes) -> threading.Thread:
+    def _writer() -> None:
+        try:
+            pipe.write(request)
+            pipe.flush()
+        except BaseException:
+            pass
+        finally:
+            with suppress(OSError, ValueError):
+                pipe.close()
+
+    thread = threading.Thread(target=_writer, daemon=True, name="deepseek-provider-stdin")
+    thread.start()
+    return thread
+
+
+def _read_stdout_envelopes(stdout_pipe, state: _Communication) -> None:
+    total = 0
+    last_line = b""
+    while True:
+        chunk = stdout_pipe.readline(MAX_RESPONSE_BYTES + 1)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            state.error = True
+            return
+        stripped = chunk.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b'{"kind":"progress"'):
+            with suppress(ValueError, TypeError, json.JSONDecodeError):
+                event = json.loads(stripped)
+                if isinstance(event, dict) and event.get("kind") == "progress":
+                    report_stream_progress(event)
+            continue
+        last_line = stripped
+    state.output = last_line
+
+
 def _communicate(
     process: subprocess.Popen[bytes], request: bytes, state: _Communication, ready: threading.Event
 ) -> None:
     try:
-        stdout, _ = process.communicate(request)
-        if len(stdout) <= MAX_RESPONSE_BYTES:
-            state.output = stdout
-        else:
-            state.error = True
+        assert process.stdin is not None and process.stdout is not None
+        writer = _write_stdin_async(process.stdin, request)
+        _read_stdout_envelopes(process.stdout, state)
+        writer.join(PROCESS_STOP_SECONDS)
+        process.wait()
     except BaseException:
         state.error = True
     finally:
@@ -384,8 +428,8 @@ def request_in_subprocess(
     state = _Communication()
     ready = threading.Event()
     communication = threading.Thread(
-        target=_communicate,
-        args=(process, request, state, ready),
+        target=copy_context().run,
+        args=(_communicate, process, request, state, ready),
         daemon=True,
         name="deepseek-provider-pipe",
     )
