@@ -1,6 +1,6 @@
 ---
 name: delegate-to-deepseek
-description: 默认把中等及以下、批量、重复或机械任务作为完整逻辑单元派给 DeepSeek，并由主 Agent 独立验收。每次委派自动生成带 conversation_id / label 归属隔离的可追溯 session_id，支持通过 list_deepseek_sessions（纯只读、默认仅本对话）与 get_deepseek_session(..., view="trace") 轻量实时或事后回溯动作轨迹，并用能力固化的 resume_deepseek / resume_deepseek_readonly 延续上下文继续派工以复用已读上下文与前缀缓存；7 天后自动无损压缩归档、仅在宿主确认主对话已删除或用户要求时清理（归档主对话不删），写文件事务日志支持自动清理与存档不阻塞连续委派。适用于批量改文件、扫日志、翻译、ETL、脚本、测试、文档、CRUD、单领域重构、单组件或单 endpoint。主 Agent 可基于上下文和失败代价调整派工策略；用户显式指令、安全、权限、隐私边界和派工后验证不可突破。DEEPSEEK_MODE=off 时跳过。
+description: 默认把中等及以下、批量、重复或机械任务作为完整逻辑单元派给 DeepSeek，并由主 Agent 独立验收。支持 25 个 MCP 工具：同步/后台 coding 与 readonly、隔离 Git worktree 多任务真并行、最多 4 张工作区图片多模态输入（images）、可选 OS/容器级 Bash 沙箱（sandbox_exec/bwrap/docker）与 Task Contract 宿主机自动验收自愈（verification.run_success_checks），以及 SSE 实时进度（live_progress）、Peak/Off-Peak 成本估算与宿主机 [deepseek-mcp diff]。每次委派自动生成带 conversation_id / label 归属隔离的可追溯 session_id，支持 view="trace" 轻量回溯与能力固化的 resume_deepseek / resume_deepseek_readonly 续做以复用前缀缓存；7 天后无损压缩归档、仅在宿主确认主对话已删除或用户要求时清理。适用于批量改文件、扫日志、UI/截图审查、脚本、测试、文档、CRUD、单领域重构、并行独立子任务。用户显式指令、安全、权限、隐私边界和派工后验证不可突破。DEEPSEEK_MODE=off 时跳过。
 ---
 
 # delegate-to-deepseek — 主 Agent 派工准则
@@ -22,10 +22,13 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 
 | 需求 | API |
 |---|---|
+| 健康检查（查看模型槽位、沙箱模式、工具） | `ping()` |
 | coding，直接等结果 | `delegate_to_deepseek(task, context="", model="flash", conversation_id="", label="", images=None)` |
 | 纯静态文件分析，直接等结果 | `delegate_to_deepseek_readonly(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| 受契约约束的 coding / readonly（同步，支持自动验收自愈） | `delegate_to_deepseek_with_contract(task, contract, ...)` / `delegate_to_deepseek_readonly_with_contract(task, contract, ...)` |
 | coding，需要 steering / status / cancel | `start_deepseek(task, context="", model="flash", conversation_id="", label="", images=None)` |
 | readonly，需要 steering / status / cancel | `start_deepseek_readonly(task, context="", model="flash", conversation_id="", label="", images=None)` |
+| 受契约约束的后台 coding / readonly | `start_deepseek_with_contract(task, contract, ...)` / `start_deepseek_readonly_with_contract(task, contract, ...)` |
 | 隔离 Git worktree 同步 coding | `delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, conversation_id="", label="", images=None)` |
 | 隔离 Git worktree 并行后台 coding | `start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", conversation_id="", label="", images=None)` |
 | 列出 / 清理受管 Git worktree | `list_deepseek_worktrees()` / `remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)` |
@@ -37,11 +40,19 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 | 追溯会话详情与轨迹 | `get_deepseek_session(session_id, view="meta", include_messages=False, tail=20, max_chars=2000, conversation_id="", allow_cross_conversation=False)` |
 | 沿已有 coding 会话继续执行新指令 | `resume_deepseek(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)` |
 | 沿已有 readonly 会话继续只读分析 | `resume_deepseek_readonly(session_id, message, model=None, conversation_id="", allow_cross_conversation=False)` |
+| 核对中断检查点的未决副作用（不重放工具） | `reconcile_deepseek_session(session_id, expected_revision, conversation_id="", allow_cross_conversation=False, independent_host_review=False)` |
 | 显式删除已存储的会话 | `delete_deepseek_sessions(session_ids=None, conversation_id="", label="", older_than_days=0, archived_only=False, dry_run=False, allow_cross_conversation=False)` |
 | 查询 mutation recovery | `get_deepseek_recovery()` |
 | 确认已核验 mutation | `acknowledge_deepseek_mutations(transaction_ids)` |
 
-只读、搜索、review 已存在文件且整个任务不执行命令/写文件时用 readonly；其余或不确定时用 coding。readonly job 后续需要 Bash 或写文件时，结束/取消后重新启动 coding job，不能 steering 提权。需要在同一仓库并发执行多个独立开发任务（或隔离改动分支）时，使用 `start_deepseek_in_worktree` / `delegate_to_deepseek_in_worktree`；涉及截图/UI/架构图审查时，可通过 `images=["path/to/shot.png"]` 附带最多 4 张工作区图片（或让模型用 `Read` 直接读取）。
+只读、搜索、review 已存在文件且整个任务不执行命令/写文件时用 readonly；其余或不确定时用 coding。readonly job 后续需要 Bash 或写文件时，结束/取消后重新启动 coding job，不能 steering 提权。
+
+### 高阶能力使用准则
+
+- **多任务并行与 Worktree 生命周期**：多个独立开发子任务需要同时推进，或主工作区已有运行中的 DeepSeek 任务时，改用 `start_deepseek_in_worktree` / `delegate_to_deepseek_in_worktree`（在隔离分支 `deepseek/<id>` 上真并行，互不抢锁）。完成后先用 `list_deepseek_worktrees()` 查看 `git_status` / `diff_stat` 与 `commits_ahead`，决定合回改动后调用 `remove_deepseek_worktree(worktree_id, delete_branch=True)` 清理，避免残留分支与目录；活跃租约未释放前删除会被 fail-closed 拒绝。
+- **契约自动验收与自愈**：需要严格限制读写路径或自动跑验收命令时，使用 `*_with_contract` 并在 `contract.verification` 中显式设置 `{"run_success_checks": true, "sandbox": "auto", "timeout_seconds": 60, "max_repair_attempts": 1}`；宿主机在沙箱中自动执行 `constraints.success_checks`，失败会把有界错误尾部回灌模型自动修复并复验。未传 `verification` 的契约保持 `not_run`。
+- **多模态图片输入**：涉及截图、UI、架构图审查时，可通过 `images=["path/to/shot.png"]` 附带最多 4 张工作区 PNG/JPEG/GIF/WebP（单张 ≤ 4 MiB，魔数校验），或让模型用 `Read` 直接读取；落盘会话自动剥离原始 base64。
+- **实时流式进度巡检**：长耗时后台任务轮询 `get_deepseek_status(job_id)` 时，查看 `live_progress` 的 `phase`（`thinking` / `responding` / `tool_calls`）以及 `reasoning_chars` / `content_chars` 增长情况，区分“正在深度思考”与“真正卡死”。
 
 ### 会话追溯与续做
 
@@ -100,7 +111,7 @@ DeepSeek 看不到主对话历史、主 Agent 私有记忆或未显式提供的�
 
 `context` 只补必要信息：技术栈/版本、命名/schema/接口约定、已知项目规则、外部文档关键结论、已知坑或失败现象。
 
-普通任务省略 `model`；困难任务明确升级：
+普通任务省略 `model`；困难任务明确升级（示例为 Claude Code 工具名；Antigravity / Codex 等宿主使用各自注册的 `deepseek` MCP 工具名）：
 
 ```text
 mcp__deepseek__delegate_to_deepseek(
@@ -118,10 +129,11 @@ DeepSeek 没有 web 工具。任务依赖最新或不熟悉的框架/API、小�
 
 DeepSeek 自报完成不等于完成。主 Agent 至少：
 
-1. 查看关键 diff / 产物。
-2. 检查 schema、接口、边界和数量级。
-3. 能运行测试/静态检查时运行。
-4. 疑有异常、漏改或中途停止时，先用 `get_deepseek_session(session_id, view="trace")` 追溯动作轨迹；确实需要原始上下文再拉 `view="messages"`；需要显式核验文件摘要时可调用 `get_deepseek_recovery()`。
+1. 优先核对返回中的宿主机观测证据：`[deepseek-mcp diff]`（`mutated_files` / `git_status` / `diff_stat`）、成本与缓存命中行，以及契约模式的 `verification.overall_status`（`checks_passed` 仅证明已声明检查通过，仍需复核语义与边界）。
+2. 查看关键 diff / 产物，检查 schema、接口、边界和数量级。
+3. 未开启自动验收或需补充检查时，独立运行测试/静态检查。
+4. 疑有异常、漏改或中途停止时，先用 `get_deepseek_session(session_id, view="trace")` 追溯动作轨迹；确实需要原始上下文再拉 `view="messages"`；需要显式核验文件摘要时可调用 `get_deepseek_recovery()`；中断检查点含 `pending_effect` 时先用 `reconcile_deepseek_session` 核对再续做。
+5. 使用了隔离 worktree 时，核验合回或确认无需保留后调用 `remove_deepseek_worktree(worktree_id, delete_branch=True)` 清理。
 
 小问题主 Agent 直接修；明显遗漏且 `context_health == "healthy"` 时，优先用 `resume_deepseek(session_id, "<明确反馈>", conversation_id=...)` 在原上下文中修补；Flash 能力不足可在原会话上调用 `resume_deepseek(session_id, "<补充要求>", model="pro", conversation_id=...)` 升级或新建 Pro 任务；大范围错误、权限问题或连续失败则停止派工并接管。
 
@@ -131,7 +143,7 @@ DeepSeek 自报完成不等于完成。主 Agent 至少：
 |---|---|
 | MCP / API 未配置或不可用 | 主 Agent 接管 |
 | capability/tool not allowed | 不绕过权限；接管或让 operator 调整配置 |
-| busy / workspace already owned | 处理现有 job 后再派，不并发写同一 workspace |
+| busy / workspace already owned | 同仓库独立子任务改用 `start_deepseek_in_worktree` / `delegate_to_deepseek_in_worktree` 并行推进；必须改同一工作区时先处理现有 job |
 | 超 max_turns / 任务过大 | 用 `get_deepseek_session` 定位进度后按逻辑单元拆分或 `resume_deepseek` 续做 |
 | Flash 质量不足 | 验证后用 `resume_deepseek(..., model="pro")` 或新建 Pro 任务 |
 | 连续两次质量差 | 本会话停止主动派工 |
