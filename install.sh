@@ -35,20 +35,20 @@ echo ""
 # ===== Step 0: 找已安装的受支持 Python =====
 PYTHON_CMD=""
 supported_python() {
-    "$@" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)' \
+    "$@" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1)' \
         >/dev/null 2>&1
 }
 
 find_python() {
     local candidate version
-    for candidate in python3.12 python3.11 python3.10 python3 python; do
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
         if command -v "$candidate" >/dev/null 2>&1 && supported_python "$candidate"; then
             PYTHON_CMD="$candidate"
             return 0
         fi
     done
     if command -v py >/dev/null 2>&1; then
-        for version in -3.12 -3.11 -3.10; do
+        for version in -3.13 -3.12 -3.11 -3.10; do
             if supported_python py "$version"; then
                 PYTHON_CMD="py $version"
                 return 0
@@ -59,8 +59,8 @@ find_python() {
 }
 
 if ! find_python; then
-    echo "✗ PATH 中没有受支持的 Python 3.10–3.12。"
-    echo "  请先从 https://www.python.org/downloads/ 安装 Python 3.12，再重跑。"
+    echo "✗ PATH 中没有受支持的 Python 3.10–3.13。"
+    echo "  请先从 https://www.python.org/downloads/ 安装 Python 3.13 或 3.12，再重跑。"
     echo "  安装器不会下载或执行远程 bootstrap 脚本。"
     exit 1
 else

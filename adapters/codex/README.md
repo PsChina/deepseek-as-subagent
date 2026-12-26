@@ -5,7 +5,7 @@ planning, judgment, and final verification.
 
 ## Install
 
-Python 3.10–3.12 and a current Codex CLI are supported:
+Python 3.10–3.13 and a current Codex CLI are supported:
 
 ```bash
 bash adapters/codex/install.sh
@@ -14,7 +14,7 @@ bash adapters/codex/install.sh
 Python must already be installed; the adapter never bootstraps Python or `uv`
 from a remote script. The installer is transactional:
 
-1. selects an installed Python 3.12, 3.11, or 3.10;
+1. selects an installed Python 3.13, 3.12, 3.11, or 3.10;
 2. builds a fresh, non-editable generation under
    `~/.deepseek-mcp/codex-venvs/`;
 3. installs the exact distributions and hashes in `requirements.lock` without

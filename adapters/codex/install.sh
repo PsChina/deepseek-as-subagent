@@ -46,20 +46,20 @@ fi
 PYTHON_CMD=()
 
 supported_python() {
-    "$@" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)' \
+    "$@" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1)' \
         >/dev/null 2>&1
 }
 
 find_python() {
     local candidate version
-    for candidate in python3.12 python3.11 python3.10 python3 python; do
+    for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
         if command -v "$candidate" >/dev/null 2>&1 && supported_python "$candidate"; then
             PYTHON_CMD=("$candidate")
             return 0
         fi
     done
     if command -v py >/dev/null 2>&1; then
-        for version in -3.12 -3.11 -3.10; do
+        for version in -3.13 -3.12 -3.11 -3.10; do
             if supported_python py "$version"; then
                 PYTHON_CMD=(py "$version")
                 return 0
@@ -70,8 +70,8 @@ find_python() {
 }
 
 if ! find_python; then
-    echo "✗ A supported Python (3.10–3.12) was not found."
-    echo "  Install Python 3.12 from https://www.python.org/downloads/, then retry."
+    echo "✗ A supported Python (3.10–3.13) was not found."
+    echo "  Install Python 3.13 or 3.12 from https://www.python.org/downloads/, then retry."
     echo "  This installer does not download or execute remote bootstrap scripts."
     exit 1
 fi
