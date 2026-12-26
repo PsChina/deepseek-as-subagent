@@ -35,8 +35,9 @@
        Host verifies representative changes / tests
 ```
 
-Coding Bash runs on the trusted host with `cwd=workspace`; it is bounded and
-credential-isolated, but it is not an OS sandbox.
+Coding Bash defaults to bounded, credential-isolated `trusted_host` execution
+(`cwd=workspace`); set `bash_sandbox` in `config.json` (`auto`, `sandbox_exec`,
+`bwrap`, or digest-pinned `docker`) to enforce OS/container sandboxing.
 
 ### Read-only analysis delegation
 
@@ -62,15 +63,19 @@ credential-isolated, but it is not an OS sandbox.
 
 Optional Task Contracts add per-delegation tool permissions, workspace-relative
 read/write scopes, and bounded tool-call and mutation budgets through four
-explicit contract-aware entrypoints. When a contract is supplied, Bash is
-disabled; file scopes are checked at dispatch and again after canonical path
-resolution. Built-in secret-path denials cannot be removed by caller rules.
+explicit contract-aware entrypoints. When a contract is supplied, interactive
+Bash is disabled; file scopes are checked at dispatch and again after canonical
+path resolution. Built-in secret-path denials cannot be removed by caller rules.
 
 Contract-bound results include a structured handoff with policy checks,
 resource accounting, mutation digests, and host-observed workspace readback.
-This is evidence for review, not proof of functional correctness or an
-OS-level sandbox. See [Task Contracts](docs/task-contract.md) for the schema,
-entrypoints, enforcement model, and limitations.
+An optional `verification` block (`run_success_checks`, `sandbox`,
+`timeout_seconds`, `max_repair_attempts`) lets the host run declared
+`constraints.success_checks` inside the configured sandbox and feed failure
+tails back for bounded self-heal turns (`overall_status="checks_passed"`).
+Legacy contracts without `verification` remain digest-compatible and mark
+`success_checks` as `not_run`. See [Task Contracts](docs/task-contract.md) for
+the schema, entrypoints, enforcement model, and limitations.
 
 ## Quick start
 
@@ -95,8 +100,8 @@ OpenAI-compatible server does not need a DeepSeek key. Then run `claude` and
 try `/ds inspect this workspace and summarize its structure`.
 
 To upgrade, fetch and inspect an explicit tag or commit, then re-run the local
-installer. Coding always uses `trusted_host`; read-only APIs need neither Bash
-nor Docker/Podman. For
+installer. Coding defaults to `trusted_host` (configurable via `bash_sandbox`);
+read-only APIs need neither Bash nor Docker/Podman. For
 Codex or other MCP clients, see [Install](#install) below.
 
 ## How is this different from existing DeepSeek MCP servers?
@@ -132,10 +137,11 @@ and gets a result back. Token savings are end-to-end.
 
 ## Compatibility
 
-The four delegation entry points accept one additive optional argument,
-`model="flash" | "pro"`. Existing calls that omit it remain valid and now default
-to the Flash profile. Background-job, session-tracing/resuming, and recovery tools
-remain additive, and mutation journaling no longer blocks new delegations.
+The delegation entry points accept optional `model="flash" | "pro"` (defaulting
+to `flash`) and optional `images=["path/to/shot.png"]` (up to 4 workspace
+PNG/JPEG/GIF/WebP files). Existing calls that omit them remain valid.
+Background-job, Git worktree, session-tracing/resuming, contract, and recovery
+tools remain additive, and mutation journaling no longer blocks new delegations.
 Clients should not parse health/error text byte-for-byte because diagnostics are now more specific. Provider calls use an OpenAI-compatible Chat Completions API, including DeepSeek's [compatible endpoint](https://api-docs.deepseek.com/api/create-chat-completion/).
 Local Python module signatures are implementation details rather than a stable
 public API.
@@ -230,7 +236,32 @@ the existing readonly job.
 
 If a steering message arrives after DeepSeek has planned tool calls but before a not-yet-executed tool runs, the stale tool call is skipped and DeepSeek re-plans from the new parent instruction.
 
-Only **one DeepSeek execution per canonical workspace** may run at a time, including executions started by separate MCP server processes. This lease coordinates DeepSeek MCP executions only; it cannot prevent the host agent, IDE, user, or another local process from changing the workspace. While a coding background job is running, the host should steer, query, or cancel that job rather than independently mutate the same workspace, then resume host-side edits after the job reaches a terminal state. Background job IDs and results are session-scoped; collect the result before closing the host session.
+### Parallel Git worktrees & multimodal input
+
+Only **one DeepSeek execution per canonical workspace** may run at a time,
+including executions started by separate MCP server processes. To run multiple
+coding tasks concurrently on the same Git repository—or isolate changes on a
+review branch—use the managed worktree entrypoints:
+
+```text
+delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, images=None)
+start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", images=None) -> job_id
+list_deepseek_worktrees()
+remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)
+```
+
+Worktrees live under `~/.deepseek-worktrees/` on isolated `deepseek/<id>`
+branches; removal refuses to run while an active execution lease owns that
+worktree. On any delegation entrypoint, pass `images=["ui.png"]` (up to 4
+workspace-relative PNG/JPEG/GIF/WebP files) or let the model call `Read` on a
+workspace image directly; raw base64 payloads are stripped before session
+persistence.
+
+During background runs, `get_deepseek_status(job_id)` exposes `live_progress`
+(`phase`, `reasoning_chars`, `content_chars`, `turns`, `tool_calls`, `tokens`)
+driven by SSE streaming.
+
+This lease coordinates DeepSeek MCP executions only; it cannot prevent the host agent, IDE, user, or another local process from changing the workspace. While a coding background job is running, the host should steer, query, or cancel that job rather than independently mutate the same workspace, then resume host-side edits after the job reaches a terminal state. Background job IDs and results are session-scoped; collect the result before closing the host session.
 
 ### Session tracing & continuation
 
@@ -477,8 +508,25 @@ to the config. It is the file-tool path boundary and the working directory for
 coding Bash; it is not an OS sandbox for trusted-host Bash.
 
 `delegate_to_deepseek` and `start_deepseek` always use full coding tools and
-bounded `trusted_host` Bash. `delegate_to_deepseek_readonly` and
-`start_deepseek_readonly` always use only Read/Glob/Grep and never expose Bash.
+bounded Bash (default `trusted_host`, or the configured `bash_sandbox`).
+`delegate_to_deepseek_readonly` and `start_deepseek_readonly` always use only
+Read/Glob/Grep and never expose Bash.
+
+For hybrid **local Flash + cloud Pro** routing, set per-slot endpoints without
+sharing hosted keys with HTTP/loopback servers:
+
+```json
+{
+  "flash": "your-local-model",
+  "flash_base_url": "http://127.0.0.1:8080/v1",
+  "flash_reasoning_effort": "provider-default",
+  "pro": "deepseek-v4-pro",
+  "pro_base_url": "https://api.deepseek.com",
+  "pro_api_key_env": "DEEPSEEK_API_KEY",
+  "pro_reasoning_effort": "high",
+  "bash_sandbox": "auto"
+}
+```
 The selected API—not a task argument or model request—freezes that capability
 for the job lifetime.
 See [SECURITY.md](SECURITY.md) for boundaries and platform limitations.

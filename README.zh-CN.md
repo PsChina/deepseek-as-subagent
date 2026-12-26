@@ -34,8 +34,8 @@
        主 Agent 抽样检查改动 / 测试后再汇报
 ```
 
-Coding Bash 在可信宿主机上以 `cwd=workspace` 运行；它有时限、输出和凭证隔离，
-但不是操作系统级沙箱。
+Coding Bash 默认在可信宿主机上以 `cwd=workspace` 运行（`trusted_host`，有界且隔离凭证）；
+如需 OS/容器级隔离，可在 `config.json` 中显式配置 `bash_sandbox`（`auto` / `sandbox_exec` / `bwrap` / 固定 `@sha256` 的 `docker`）。
 
 ### 只读分析委派
 
@@ -59,9 +59,9 @@ Coding Bash 在可信宿主机上以 `cwd=workspace` 运行；它有时限、输
 
 ### 受任务契约约束的委派
 
-可选的 Task Contract 为单次委派增加工具权限、工作区相对读写范围，以及工具调用次数和文件变更字节预算。项目提供四个显式的契约版同步 / 后台入口。传入契约后会禁用 Bash；文件路径在工具分发时检查，并在底层解析出规范路径后再次检查。调用方只能增加敏感路径拒绝规则，不能移除内置规则。
+可选的 Task Contract 为单次委派增加工具权限、工作区相对读写范围，以及工具调用次数和文件变更字节预算。项目提供四个显式的契约版同步 / 后台入口。传入契约后会禁用模型侧交互式 Bash；文件路径在工具分发时检查，并在底层解析出规范路径后再次检查。调用方只能增加敏感路径拒绝规则，不能移除内置规则。
 
-契约版结果会返回结构化交接报告，包含策略检查、资源用量、变更摘要和宿主机实际回读证据。这些是供人工审查的证据，不代表功能正确性，也不等同于操作系统级沙箱。完整 schema、入口、执行边界和限制见 [Task Contract 文档](docs/task-contract.md)。
+契约版结果会返回结构化交接报告，包含策略检查、资源用量、变更摘要和宿主机实际回读证据。传入可选的 `verification`（`run_success_checks`、`sandbox`、`timeout_seconds`、`max_repair_attempts`）后，宿主机可在沙箱内自动执行 `constraints.success_checks`，失败时将有界错误尾部回灌模型进行自动修复并复验（通过标记 `overall_status="checks_passed"`）；未传 `verification` 的旧契约保持摘要不变且 `success_checks` 为 `not_run`。完整 schema、入口、执行边界和限制见 [Task Contract 文档](docs/task-contract.md)。
 
 ## 快速开始
 
@@ -85,7 +85,7 @@ Windows 设置 `DEEPSEEK_API_KEY` 环境变量。本地 loopback OpenAI-compatib
 /ds 检查当前工作区并总结代码结构
 ```
 
-升级时会先验证现有运行配置。coding 固定使用 `trusted_host`；只读 API
+升级时会先验证现有运行配置。coding 默认使用 `trusted_host`（可通过 `bash_sandbox` 切换 OS/容器沙箱）；只读 API
 固定只使用 Read/Glob/Grep，不依赖容器运行时。
 
 Codex 和其它 MCP 客户端见下方安装说明。
@@ -120,8 +120,8 @@ Codex 和其它 MCP 客户端见下方安装说明。
 
 ## 兼容性
 
-四个委派入口新增一个可选参数 `model="flash" | "pro"`。旧调用不传该参数时仍然合法，
-并默认选择 Flash 档。后台任务、会话追溯/续做与恢复工具均为增量能力；mutation
+委派入口新增可选参数 `model="flash" | "pro"`（默认 `flash`）和可选 `images=["path/to/shot.png"]`（最多 4 张工作区 PNG/JPEG/GIF/WebP 图片）。旧调用不传这些参数时仍然合法。
+后台任务、Git worktree、契约自动验收、会话追溯/续做与恢复工具均为增量能力；mutation
 journal 改为委派前自动清理并归档分歧记录，不再阻断连续委派。
 健康检查和错误文本包含更明确的诊断信息，不承诺逐字节不变。Provider 使用
 OpenAI-compatible Chat Completions API，也包括 DeepSeek 的
@@ -213,7 +213,22 @@ steering 会在模型 / 工具操作之间的安全点生效。cancel 会立即�
 
 如果新 steering 在 DeepSeek 已经规划出 tool call、但某个旧 tool call 尚未真正执行时到达，该旧 tool call 会被跳过，DeepSeek 下一轮直接按最新指令重新规划。
 
-每个规范化工作区同一时间只允许一个 DeepSeek execution，包括由不同 MCP server 进程启动的执行。这个租约只协调 DeepSeek MCP execution，无法阻止主 Agent、IDE、用户或其它本地进程修改工作区。coding 后台 job 运行期间，主 Agent 应优先通过 steering、status 或 cancel 控制该 job，不要同时独立修改同一工作区；等 job 进入终态后再恢复主 Agent 侧写入。后台 job ID 与结果只在当前 MCP session 内有效，关闭宿主前应先取回结果。
+### 并行 Git worktree 与多模态输入
+
+每个规范化工作区同一时间只允许一个 DeepSeek execution，包括由不同 MCP server 进程启动的执行。如需在同一 Git 仓库并发运行多个独立开发任务，或把改动隔离到独立分支审查，可使用受管 worktree 入口：
+
+```text
+delegate_to_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", keep_worktree=True, images=None)
+start_deepseek_in_worktree(task, context="", model="flash", base_ref="HEAD", images=None) -> job_id
+list_deepseek_worktrees()
+remove_deepseek_worktree(worktree_id, delete_branch=False, force=False)
+```
+
+Worktree 存放在 `~/.deepseek-worktrees/` 下的独立 `deepseek/<id>` 分支上；活跃租约未释放时删除会被 fail-closed 拒绝。所有委派入口均支持 `images=["ui.png"]` 附带最多 4 张工作区图片（或由模型直接 `Read` 工作区图片），落盘会话时自动剥离原始 base64。
+
+后台任务运行期间，`get_deepseek_status(job_id)` 会返回基于 SSE 流式遥测的实时 `live_progress`（`phase`、`reasoning_chars`、`content_chars`、`turns`、`tool_calls`、`tokens`）。
+
+这个租约只协调 DeepSeek MCP execution，无法阻止主 Agent、IDE、用户或其它本地进程修改工作区。coding 后台 job 运行期间，主 Agent 应优先通过 steering、status 或 cancel 控制该 job，不要同时独立修改同一工作区；等 job 进入终态后再恢复主 Agent 侧写入。后台 job ID 与结果只在当前 MCP session 内有效，关闭宿主前应先取回结果。
 
 ### 3. 会话追溯与续做
 
@@ -423,10 +438,24 @@ MCP API 会在加载配置后应用各自固定的 profile。
 
 运行时可用环境变量覆盖：`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_WORKSPACE`、`DEEPSEEK_MODE=off`。
 
-`delegate_to_deepseek` 与 `start_deepseek` 固定使用完整 coding 工具和有界
-`trusted_host` Bash。`delegate_to_deepseek_readonly` 与
+`delegate_to_deepseek` 与 `start_deepseek` 固定使用完整 coding 工具和有界 Bash（默认 `trusted_host`，也可通过 `bash_sandbox` 切换 OS/容器沙箱）。`delegate_to_deepseek_readonly` 与
 `start_deepseek_readonly` 固定只给 Read/Glob/Grep，绝不暴露 Bash，也不依赖
-Docker/Podman。能力由所选 API 固定，而不是由 task 参数或模型请求决定，整个
+Docker/Podman。
+
+如需“**本地模型跑 Flash + 官方云端跑 Pro**”混合路由，可在配置中按槽位指定端点（HTTP/loopback 槽位绝不继承云端密钥）：
+
+```json
+{
+  "flash": "your-local-model",
+  "flash_base_url": "http://127.0.0.1:8080/v1",
+  "flash_reasoning_effort": "provider-default",
+  "pro": "deepseek-v4-pro",
+  "pro_base_url": "https://api.deepseek.com",
+  "pro_api_key_env": "DEEPSEEK_API_KEY",
+  "pro_reasoning_effort": "high",
+  "bash_sandbox": "auto"
+}
+```能力由所选 API 固定，而不是由 task 参数或模型请求决定，整个
 job 生命周期都不能改变。具体边界见 [SECURITY.md](SECURITY.md)。
 
 ## 卸载
