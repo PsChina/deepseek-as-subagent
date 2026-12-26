@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Python](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.10--3.13-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/PsChina/deepseek-as-subagent?style=social)](https://github.com/PsChina/deepseek-as-subagent)
 [![Glama MCP server](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent/badges/score.svg)](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent)
@@ -10,7 +10,7 @@
 [![Mentioned in Awesome MCP Servers](https://awesome.re/mentioned-badge.svg)](https://github.com/punkpeye/awesome-mcp-servers)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](https://github.com/PsChina/deepseek-as-subagent)
 
-> 让 DeepSeek 或你自己的 OpenAI-compatible 本地模型，在 Claude Code / Codex CLI 里作为**真正的 sub-agent**运行。
+> 让 DeepSeek 或你自己的 OpenAI-compatible 本地模型，在 Claude Code / Codex CLI / Antigravity 里作为**真正的 sub-agent**运行。
 > 主 Agent 保留主对话、规划、判断与验收；所选模型获得自己的工具循环，负责执行型工作。
 > Coding API 使用工作区受限写入和有界 `trusted_host` Bash；独立只读 API 提供不执行命令的纯文件分析。
 
@@ -72,7 +72,7 @@ cd deepseek-as-subagent
 ./install.sh
 ```
 
-需要先安装 Python 3.10–3.12。安装器不会把远程 bootstrap 脚本直接
+需要先安装 Python 3.10–3.13。安装器不会把远程 bootstrap 脚本直接
 传给 shell，依赖统一从 `requirements.lock` 按版本和 hash 校验安装。
 之后会注册 MCP server，把 skill + `/ds` 命令复制到受保护的 generation，
 不会修改 shell 启动文件。helper 在核心注册提交后尽力部署；遇到外来目标会保留并告警。
@@ -151,6 +151,10 @@ Claude 和 Codex 安装器都会新建隔离运行时，验证配置与 MCP 协�
 会在启动时被拒绝。
 两个安装器都会串行化 install/uninstall 事务；若进程被强杀，会故意留下
 fail-closed 空锁。只有确认没有安装/卸载进程后才应人工删除该锁。
+
+### Antigravity
+
+参见 [adapters/antigravity/README.md](adapters/antigravity/README.md) 了解 stdio MCP 注册、`conversation_id` 隔离与 `sync-deleted` 宿主生命周期同步配置。
 
 ### Cursor / Cline / Claude Desktop / 其它 MCP 客户端
 
@@ -303,6 +307,8 @@ max_retries=0
   "pro_reasoning_effort": "high",
   "_reasoning_effort_options": ["provider-default", "none", "low", "high", "max"],
   "max_turns": 50,
+  "max_output_tokens": 16384,
+  "max_total_tokens": 1000000,
   "max_run_seconds": 18000,
   "allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
 }
@@ -342,7 +348,7 @@ LM Studio、vLLM、SGLang、Ollama 的兼容端点及其他兼容服务。这些
 
 修改安装器生成的配置时，要同时替换上面两个推理强度字段。通用 endpoint 不会收到
 DeepSeek 专用的 `thinking` 扩展；显式设置推理强度时仅发送 `reasoning_effort`，需要服务支持。
-`max_output_tokens` 控制每轮输出上限（1–16384，默认 16384）。本地上下文较小时应降低此值，
+`max_output_tokens` 控制每轮输出上限（1–65536，默认 16384）。启用 `high`/`max` 深度思考时可适当调高；本地上下文较小时应降低此值，
 为提示词和累积的工具历史留出空间。
 
 HTTP provider 和 loopback HTTPS endpoint 默认使用 dummy 凭证，不会自动继承
@@ -355,7 +361,9 @@ HTTP provider 和 loopback HTTPS endpoint 默认使用 dummy 凭证，不会自�
 服务至少要支持 `/v1/chat/completions` 和 OpenAI-compatible tool calling，并提供足够容纳委派
 任务及工具历史的上下文，且能返回格式合理的结构化 tool call。模型发出工具调用后，agent loop
 会继续执行所选的 Read / Write / Edit / Bash / Glob / Grep / NotebookEdit，再把结果发回模型。
-每次委派的 token 预算为 1,000,000，累计所有请求的输入和输出，包括每轮重新发送的历史。
+同一轮中连续的只读工具调用（`Read`、`Glob`、`Grep`）会按最多 4 个并发执行，写文件与 `Bash` 保持严格串行并记录检查点。
+每次委派的 token 预算默认为 1,000,000（可通过 `max_total_tokens` 配置，范围 1–10,000,000），累计所有请求的输入和输出，包括每轮重新发送的历史。
+同步委派在客户端提供 `progressToken` 时会尽力发送 MCP 进度通知。
 每轮分别对输入和输出取 provider 报告值与本地估算值中的较大者；本地按每 4 个 UTF-8 JSON
 字节估算 1 个 token，计入工具 schema，不计 Unicode 转义带来的膨胀。这个估算用于资源
 预算兜底，并非精确的 tokenizer。对话历史另有独立的 12 MiB 编码后 JSON 大小限制。
@@ -414,9 +422,9 @@ Claude Code：`./uninstall.sh`。Codex：`bash adapters/codex/uninstall.sh`。
 
 两个卸载器都只移除自己管理的宿主注册，不会删除项目、DeepSeek 配置/API key、日志或账户。
 
-## 会话持久化（实现待验收）
+## 会话持久化（CI 已验收）
 
-保留 JSON/gzip 存储兼容性，通过每会话原生跨进程锁、单调版本与摘要校验保护续做、删除和清理。副作用执行前保存事务 ID 与意图，执行后保存检查点；中途崩溃保留上一份已提交历史。`reconcile_deepseek_session(session_id, expected_revision)` 根据对应事务日志核对结果，不自动重放工具。无日志的外部副作用需要宿主独立核查并明确确认。待恢复会话不会被自动保留策略或宿主同步删除。如果新委派的日志清理将移除匹配证据，系统会阻止委派并要求先核对。显式删除或确认日志仍由操作者决定。Windows 仅在本地机密 DACL 验证通过时保存会话，信任当前用户、SYSTEM 和管理员；后续变更已实现 Windows 宿主会话删除同步，等待平台 CI 与真实宿主验收。Codex/Claude 必须在同一本地存储中曾被确认存在，且两次完整缺失扫描至少间隔 60 秒；Antigravity 需要鉴权后的明确 not_found 响应。归档、活跃、待恢复会话受到保护，宿主不可访问不视为删除。
+保留 JSON/gzip 存储兼容性，通过每会话原生跨进程锁、单调版本与摘要校验保护续做、删除和清理。副作用执行前保存事务 ID 与意图，执行后保存检查点；中途崩溃保留上一份已提交历史。`reconcile_deepseek_session(session_id, expected_revision)` 根据对应事务日志核对结果，不自动重放工具。无日志的外部副作用需要宿主独立核查并明确确认。待恢复会话不会被自动保留策略或宿主同步删除。如果新委派的日志清理将移除匹配证据，系统会阻止委派并要求先核对。显式删除或确认日志仍由操作者决定。Windows 仅在本地机密 DACL 验证通过时保存会话，信任当前用户、SYSTEM 和管理员；Windows 宿主会话删除同步已在 [CI run 48443980317](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48443980317)（`9be7ae2737b4b24f71219d61572323c9a17f652e`，2026-12-10）通过全部九组 Linux、Windows、macOS（Python 3.10–3.12）任务；真实已安装宿主应用仍待现场验收。Codex/Claude 必须在同一本地存储中曾被确认存在，且两次完整缺失扫描至少间隔 60 秒；Antigravity 需要鉴权后的明确 not_found 响应。归档、活跃、待恢复会话受到保护，宿主不可访问不视为删除。
 
 参见 [SQLite 评估与恢复设计](docs/session-consistency-evaluation.md)。现阶段生产路径采用原生锁和兼容的文件格式，SQLite 仍为实验；续做开启新的任务预算，不承诺任意 Bash 副作用的自动精确一次执行。
 

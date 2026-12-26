@@ -52,9 +52,8 @@ description: 默认把中等及以下、批量、重复或机械任务作为完�
 
 `model` 只允许 `flash` 或 `pro`；不传时使用 `flash`。
 
-- **Flash：强前沿 coding-agent 档，默认主力。** 粗略定位为高端 Sonnet 到 Opus 竞争区间：DeepSeek [V4.1-Flash-1017 官方模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)中，它在 DeepSWE v1.1、Automation-Bench、Agents' Last Exam、Apex Bench 上超过 Opus 5，但在 Terminal-Bench 4.0、ProgramBench、NL2Repo-Bench 上落后。用于常规 coding、review、调查、重构、测试、批处理和大多数多文件任务。
-- **Pro：旗舰级困难任务档，目标定位约 Opus / Sol 级。** 用于复杂 debugging、架构级推理、困难跨文件任务、失败代价高的改动，或 Flash 已经失败后的升级。
-- **当前路由要点：** 截至 2026-10-22，DeepSeek 官方公告称 `deepseek-v4-pro` 会在 V4.1-Pro 上线前路由到 V4.1-Flash。若 `pro` 配置仍指向该别名，Pro 实际上不会带来能力升级；只有配置到真实更强的模型后，才按 Pro 档派工。公告：https://www.deepseek.com/en/news/deepseek-v4-1-flash/。
+- **Flash：强前沿 coding-agent 档，默认主力。** `deepseek-flash` 对应 [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)（2026-12-14 发布，1M 上下文 / 384K 最大输出，MIT 开源权重），针对并行工具调用与长程 coding/terminal 任务优化。用于常规 coding、review、调查、重构、测试、批处理和大多数多文件任务。
+- **Pro：旗舰级困难任务档。** `deepseek-v4-pro` 继续独立运行 **DeepSeek-V4-Pro-0813**（1.6T MoE / 49B 激活，1M 上下文 / 384K 最大输出；DeepSeek 已撤回 2026 年 9 月将 `deepseek-v4-pro` 路由到 Flash 的计划）。用于复杂 debugging、架构级推理、困难跨文件任务、失败代价高的改动，或 Flash 已经失败后的升级。
 - 普通任务默认 Flash；只有任务难度或 Flash 的失败记录明确要求时才选 Pro。主 Agent 只选择 `flash/pro`，不要尝试控制 reasoning effort；thinking 档位由用户配置决定。
 - background job 启动时冻结模型、reasoning effort 与能力。需要换模型时结束/取消当前 job，再新建 job。
 

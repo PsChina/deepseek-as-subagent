@@ -8,9 +8,7 @@ description: 显式派工给 DeepSeek sub-agent（绕过 Claude 自动决策）�
 `/ds` 固定调用完整 coding API；明确只做静态文件分析的任务应由主 Agent 选择
 `delegate_to_deepseek_readonly`。
 
-模型选择遵循 `delegate-to-deepseek` skill：Flash 是强前沿 coding-agent 档，粗略处于高端 Sonnet 到 Opus 竞争区间，默认用于大多数 coding 任务；Pro 目标约为 Opus / Sol 级，用于复杂 debugging、架构推理、困难跨文件任务或 Flash 已失败后的升级。
-
-注意：截至 2026-10-22，DeepSeek 官方说明 `deepseek-v4-pro` 在 V4.1-Pro 上线前会路由到 V4.1-Flash。如果配置的 Pro 槽位仍使用该别名，就不会产生实际能力升级。具体路由和任务边界见 skill 第 3 节。
+模型选择遵循 `delegate-to-deepseek` skill：Flash（`deepseek-flash` → DeepSeek-V4.1-Flash-1214）是强前沿 coding-agent 档，默认用于大多数 coding 任务；Pro（`deepseek-v4-pro` → DeepSeek-V4-Pro-0813，DeepSeek 已撤回路由到 Flash 的计划）用于复杂 debugging、架构推理、困难跨文件任务或 Flash 已失败后的升级。具体路由和任务边界见 skill 第 3 节。
 
 ## 你要做的
 

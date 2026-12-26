@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Python](https://img.shields.io/badge/python-3.10--3.12-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.10--3.13-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/PsChina/deepseek-as-subagent?style=social)](https://github.com/PsChina/deepseek-as-subagent)
 [![Glama MCP server](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent/badges/score.svg)](https://glama.ai/mcp/servers/PsChina/deepseek-as-subagent)
@@ -10,7 +10,7 @@
 [![Mentioned in Awesome MCP Servers](https://awesome.re/mentioned-badge.svg)](https://github.com/punkpeye/awesome-mcp-servers)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](https://github.com/PsChina/deepseek-as-subagent)
 
-> Run DeepSeek — or your own OpenAI-compatible local model — as a **real sub-agent** inside Claude Code / Codex CLI.
+> Run DeepSeek — or your own OpenAI-compatible local model — as a **real sub-agent** inside Claude Code / Codex CLI / Antigravity.
 > The host agent keeps the main conversation, planning, judgment, and verification.
 > The selected model gets its own agent loop for execution-heavy work.
 > Coding APIs use workspace-scoped writes and bounded trusted-host Bash; separate read-only APIs provide pure file analysis without command execution.
@@ -81,7 +81,7 @@ cd deepseek-as-subagent
 ./install.sh
 ```
 
-Python 3.10–3.12 must already be installed. The installer never pipes a remote
+Python 3.10–3.13 must already be installed. The installer never pipes a remote
 bootstrap script into a shell. It installs the exact, hash-verified dependency
 set in `requirements.lock`, registers the MCP server with Claude Code, deploys
 protected generation copies of the skill + `/ds` slash command. It does not
@@ -165,6 +165,10 @@ are enabled; unsafe layouts are rejected at startup.
 Both installers serialize install/uninstall transactions. A hard-killed
 installer intentionally leaves an empty fail-closed lock that must be removed
 only after confirming no installer is running.
+
+### Antigravity
+
+See [adapters/antigravity/README.md](adapters/antigravity/README.md) for stdio MCP registration, `conversation_id` isolation, and `sync-deleted` host-lifecycle configuration.
 
 ### Cursor / Cline / Claude Desktop / other MCP clients
 
@@ -341,6 +345,8 @@ receive.
   "pro_reasoning_effort": "high",
   "_reasoning_effort_options": ["provider-default", "none", "low", "high", "max"],
   "max_turns": 50,
+  "max_output_tokens": 16384,
+  "max_total_tokens": 1000000,
   "max_run_seconds": 18000,
   "allowed_tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
 }
@@ -384,8 +390,9 @@ use it only on loopback or a trusted network, and prefer HTTPS on untrusted netw
 When updating an installer-generated config, replace both reasoning effort fields
 as shown above. Generic endpoints receive no DeepSeek-specific `thinking` extension;
 explicit efforts send only `reasoning_effort`, which the server must support.
-`max_output_tokens` bounds each response (1–16384; default 16384). Lower it for
-small local context windows, leaving room for the prompt and accumulated tool history.
+`max_output_tokens` bounds each response (1–65536; default 16384). Raise it for
+heavy `high`/`max` reasoning turns; lower it for small local context windows,
+leaving room for the prompt and accumulated tool history.
 
 HTTP provider endpoints and loopback HTTPS endpoints use a dummy credential by
 default and never inherit `DEEPSEEK_API_KEY` or the stored `api_key`; this
@@ -400,9 +407,13 @@ The server must support `/v1/chat/completions` with OpenAI-compatible tool
 calling, enough context for the delegated task and tool history, and reasonably
 well-formed structured tool calls. The agent loop continues after a tool call,
 executes the selected Read / Write / Edit / Bash / Glob / Grep / NotebookEdit
-tool, and sends the result back to the model. The per-run token budget is
-1,000,000 cumulative input and output tokens across all requests, including
-re-sent history. Each request uses the greater of reported usage and a local
+tool, and sends the result back to the model. Contiguous read-only tool calls
+(`Read`, `Glob`, `Grep`) in a single turn execute in bounded parallel batches
+(up to 4 at a time), while mutations and `Bash` remain strictly serialized and
+checkpointed. The per-run token budget defaults to 1,000,000 cumulative input
+and output tokens across all requests (`max_total_tokens`, configurable 1–10,000,000),
+including re-sent history. Synchronous delegations emit best-effort MCP progress
+notifications when the client supplies a `progressToken`. Each request uses the greater of reported usage and a local
 estimate of one token per four UTF-8 JSON bytes, separately for input and output.
 The estimate includes tool schemas and excludes Unicode escape expansion; it
 is a resource-accounting fallback, not an exact tokenizer. Conversation history
@@ -468,9 +479,9 @@ Claude Code: `./uninstall.sh`. Codex: `bash adapters/codex/uninstall.sh`.
 Each uninstaller removes only its owned host registration. Neither deletes your
 projects, DeepSeek config/API key, logs, or account.
 
-## Session durability (implementation under review)
+## Session durability (CI verified)
 
-The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Recoverable pending sessions are protected from automatic retention deletion and host-sync deletion. Ordinary delegation is blocked when its journal cleanup would remove matching evidence; reconcile first. Explicit deletion or acknowledgement remains an intentional operator action. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Windows host-deletion sync is implemented in the follow-up change, pending platform CI and real-host validation. Codex/Claude deletion requires a previous positive observation in the same local store and two complete negative scans at least 60 seconds apart. Antigravity requires an authenticated explicit not-found response. Archived, active and recovery-pending sessions are protected; unavailable stores are not deletion evidence.
+The session backend retains JSON/gzip compatibility. Native per-session locks fence concurrent resume, deletion and GC. A monotonic revision and digest-checked previous checkpoint guard interrupted publication. Tool-boundary checkpoints record an exact transaction ID before side effects. `reconcile_deepseek_session(session_id, expected_revision)` uses matching journal evidence without replaying a tool; unjournaled operations require explicit independent host review. Recoverable pending sessions are protected from automatic retention deletion and host-sync deletion. Ordinary delegation is blocked when its journal cleanup would remove matching evidence; reconcile first. Explicit deletion or acknowledgement remains an intentional operator action. Windows stores sessions only in local paths with protected confidential DACLs; SYSTEM and administrators remain trusted. Windows host-deletion sync passed all nine Linux, Windows, and macOS CI jobs across Python 3.10–3.12 in [CI run 48443980317](https://github.com/PsChina/deepseek-as-subagent/actions/runs/48443980317) (`9be7ae2737b4b24f71219d61572323c9a17f652e`, 2026-12-10); actual installed host applications still require field acceptance. Codex/Claude deletion requires a previous positive observation in the same local store and two complete negative scans at least 60 seconds apart. Antigravity requires an authenticated explicit not-found response. Archived, active and recovery-pending sessions are protected; unavailable stores are not deletion evidence.
 
 See [SQLite evaluation and recovery design](docs/session-consistency-evaluation.md). Native locks and the existing file format are preferred for the current production path; the SQLite experiment is not a transcript backend. Recovery is explicit continuation with a new task budget, not automatic exact-once resumption of arbitrary Bash commands.
 
