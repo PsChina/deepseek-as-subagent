@@ -313,6 +313,57 @@ class SandboxAndContractSelfHealTests(unittest.TestCase):
             self.assertIn("--cap-drop=ALL", docker_argv)
             self.assertIn("--read-only", docker_argv)
 
+    def test_bwrap_masks_sensitive_home_subpaths_without_hiding_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home_tmp, tempfile.TemporaryDirectory() as ws_tmp:
+            home = Path(home_tmp).resolve()
+            ws = Path(ws_tmp).resolve()
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir()
+            npmrc = home / ".npmrc"
+            npmrc.write_text("//registry.npmjs.org/:_authToken=secret", encoding="utf-8")
+            venv_dir = home / ".local" / "venv"
+            venv_dir.mkdir(parents=True)
+
+            with patch.object(Path, "home", return_value=home):
+                argv = bash_sandbox.build_sandbox_argv("bwrap", "echo ok", ws, ws)
+
+            pairs = list(zip(argv, argv[1:]))
+            self.assertNotIn(("--tmpfs", str(home)), pairs)
+            self.assertIn(("--tmpfs", str(ssh_dir)), pairs)
+            self.assertIn(("--ro-bind", "/dev/null"), pairs)
+            self.assertIn(str(npmrc), argv)
+            self.assertNotIn(str(venv_dir), argv)
+
+    def test_sandbox_windows_process_attaches_and_closes_job_object(self) -> None:
+        import io
+        from unittest.mock import MagicMock
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 1234
+        fake_proc.returncode = 0
+        fake_proc.stdout = io.BytesIO(b"ok")
+        fake_proc.stderr = io.BytesIO(b"")
+        fake_proc.wait.return_value = 0
+        fake_proc.poll.return_value = 0
+        fake_job = MagicMock()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            with (
+                patch.object(bash_sandbox.os, "name", "nt"),
+                patch.object(bash_sandbox.subprocess, "Popen", return_value=fake_proc),
+                patch("deepseek_mcp.bash_tool._create_windows_job", return_value=fake_job) as create_job,
+            ):
+                code, out, _err, timed_out = bash_sandbox._run_process_bounded(
+                    ["docker", "run"], ws, {}, 5,
+                )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(bytes(out.data), b"ok")
+        self.assertFalse(timed_out)
+        create_job.assert_called_once_with(fake_proc)
+        fake_job.close.assert_called_once()
+
     @unittest.skipUnless(
         sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
         "real Seatbelt sandbox-exec test requires macOS",

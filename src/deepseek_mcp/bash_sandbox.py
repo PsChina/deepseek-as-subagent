@@ -126,6 +126,37 @@ def _build_seatbelt_profile(workspace: Path, tmp_dir: Path) -> str:
     ])
 
 
+def _bwrap_mask_entry(candidate: Path, workspace: Path, seen: set[Path]) -> list[str]:
+    try:
+        if not candidate.exists():
+            return []
+        resolved = candidate.resolve()
+    except OSError:
+        return []
+    if resolved == workspace or workspace in resolved.parents or resolved in seen:
+        return []
+    seen.add(resolved)
+    if resolved.is_dir():
+        return ["--tmpfs", str(resolved)]
+    if resolved.is_file():
+        return ["--ro-bind", "/dev/null", str(resolved)]
+    return []
+
+
+def _bwrap_home_masks(home: Path, workspace: Path) -> list[str]:
+    """Hide sensitive credential paths under $HOME without masking user toolchains."""
+    try:
+        if not home.is_dir():
+            return []
+    except OSError:
+        return []
+    args: list[str] = []
+    seen: set[Path] = set()
+    for sub in _SENSITIVE_HOME_SUBPATHS:
+        args.extend(_bwrap_mask_entry(home / sub, workspace, seen))
+    return args
+
+
 def build_sandbox_argv(
     mode: str,
     command: str,
@@ -145,11 +176,12 @@ def build_sandbox_argv(
         return ["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", command]
     if mode == "bwrap":
         bwrap = shutil.which("bwrap") or "bwrap"
-        home = str(Path.home().resolve())
+        home = Path.home().resolve()
         return [
             bwrap, "--unshare-net", "--die-with-parent", "--new-session",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", "/tmp", "--tmpfs", home,
+            "--tmpfs", "/tmp",
+            *_bwrap_home_masks(home, resolved_ws),
             "--bind", str(resolved_ws), str(resolved_ws),
             "--chdir", str(resolved_ws),
             "/bin/sh", "-c", command,
@@ -190,6 +222,18 @@ def _drain(stream, capture: _BoundedCapture) -> None:
         capture.error = exc
 
 
+def _attach_windows_job(process: subprocess.Popen[bytes]):
+    if os.name != "nt":
+        return None
+    from .bash_tool import _create_windows_job
+    return _create_windows_job(process)
+
+
+def _stop_windows_tree(process: subprocess.Popen[bytes]) -> None:
+    from .bash_tool import _stop_windows_process_tree
+    _stop_windows_process_tree(process)
+
+
 def _stop_tree(process: subprocess.Popen[bytes]) -> None:
     try:
         if os.name == "posix":
@@ -198,10 +242,21 @@ def _stop_tree(process: subprocess.Popen[bytes]) -> None:
             except ProcessLookupError:
                 pass
         elif process.poll() is None:
-            process.kill()
+            _stop_windows_tree(process)
         process.wait(timeout=_SANDBOX_STOP_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def _close_sandbox_streams(process: subprocess.Popen[bytes], readers: list[threading.Thread]) -> None:
+    for reader in readers:
+        reader.join(_SANDBOX_STOP_SECONDS)
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def _run_process_bounded(
@@ -215,6 +270,13 @@ def _run_process_bounded(
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         cwd=workspace, env=env, close_fds=True, **options,
     )
+    job = None
+    try:
+        job = _attach_windows_job(process)
+    except BaseException:
+        _stop_tree(process)
+        _close_sandbox_streams(process, [])
+        raise
     stdout, stderr = _BoundedCapture(), _BoundedCapture()
     assert process.stdout is not None and process.stderr is not None
     readers = [
@@ -230,13 +292,9 @@ def _run_process_bounded(
         timed_out = True
     finally:
         _stop_tree(process)
-        for reader in readers:
-            reader.join(_SANDBOX_STOP_SECONDS)
-        for stream in (process.stdout, process.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+        if job is not None:
+            job.close()
+        _close_sandbox_streams(process, readers)
     return int(process.returncode if process.returncode is not None else -1), stdout, stderr, timed_out
 
 
