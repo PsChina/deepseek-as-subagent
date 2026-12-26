@@ -9,6 +9,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 
+from .bash_sandbox import SandboxUnavailableError, run_sandboxed_command
 from .config import Config
 from .file_identity import ToolInputError, bounded_integer
 from .safety import SandboxViolation, check_command
@@ -337,6 +338,9 @@ def execute_bash(
     if isinstance(request, str):
         return request
     command, timeout = request
+    sandbox_mode = getattr(config, "bash_sandbox", "trusted_host")
+    if sandbox_mode != "trusted_host":
+        return _execute_sandboxed_bash(command, config, timeout, sandbox_mode)
     try:
         result = _run_on_trusted_host(command, config, timeout)
     except (TrustedHostError, RuntimeError, TypeError, ValueError) as exc:
@@ -347,3 +351,22 @@ def execute_bash(
         return _format_result(result)
     except Exception as exc:
         return f"ERROR: failed to format Bash result: {exc}"
+
+
+def _execute_sandboxed_bash(command: str, config: Config, timeout: int, mode: str) -> str:
+    try:
+        res = run_sandboxed_command(
+            command,
+            config.workspace,
+            requested_mode=mode,
+            timeout=timeout,
+            docker_image=getattr(config, "sandbox_docker_image", None),
+        )
+    except (SandboxUnavailableError, OSError, RuntimeError, ValueError) as exc:
+        return f"ERROR: sandbox unavailable: {exc}"
+    if res.timed_out:
+        return f"ERROR: command timed out after {timeout}s; sandbox ({res.sandbox}) process was terminated"
+    bash_res = _BashResult(
+        res.returncode, res.stdout, res.stderr, res.stdout_total, res.stderr_total, False,
+    )
+    return _format_result(bash_res)

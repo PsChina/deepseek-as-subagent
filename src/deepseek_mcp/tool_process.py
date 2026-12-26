@@ -78,6 +78,8 @@ def _config_payload(config) -> dict:
         "delegation_capability": config.delegation_capability,
         "expected_workspace_identity": config.expected_workspace_identity,
         "effective_policy": config.effective_policy.to_dict() if config.effective_policy is not None else None,
+        "bash_sandbox": getattr(config, "bash_sandbox", "trusted_host"),
+        "sandbox_docker_image": getattr(config, "sandbox_docker_image", None),
     }
 
 

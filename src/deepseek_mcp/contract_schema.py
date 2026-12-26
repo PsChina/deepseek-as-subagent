@@ -56,6 +56,22 @@ class ContractLimitsInput(_StrictInput):
     )
 
 
+class ContractVerificationInput(_StrictInput):
+    run_success_checks: bool = Field(
+        default=False,
+        description="Execute declared success_checks on the host after the agent finishes.",
+    )
+    sandbox: Literal["auto", "sandbox_exec", "bwrap", "docker", "trusted_host"] = Field(
+        default="auto",
+        description="Sandbox backend used by the host to execute success_checks.",
+    )
+    timeout_seconds: int = Field(default=60, ge=1, le=300)
+    max_repair_attempts: int = Field(
+        default=0, ge=0, le=3,
+        description="Optional auto-repair rounds fed back to the agent when checks fail.",
+    )
+
+
 class TaskContractInput(_StrictInput):
     version: Literal[1] = Field(default=1, description="Task Contract schema version.")
     intent: Literal["implement", "readonly_scan", "audit", "review"] = Field(
@@ -64,6 +80,7 @@ class TaskContractInput(_StrictInput):
     permissions: ContractPermissionsInput = Field(default_factory=ContractPermissionsInput)
     constraints: ContractConstraintsInput = Field(default_factory=ContractConstraintsInput)
     limits: ContractLimitsInput = Field(default_factory=ContractLimitsInput)
+    verification: ContractVerificationInput | None = Field(default=None)
 
     @field_validator("version", mode="before")
     @classmethod

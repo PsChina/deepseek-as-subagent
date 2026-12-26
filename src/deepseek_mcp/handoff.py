@@ -59,7 +59,7 @@ def build_handoff(result: object) -> dict | None:
     verification = verify_execution_record(
         contract, mutations, bash["executed_calls"],
         result.get("tool_calls"), result.get("mutation_bytes_reserved"),
-        result.get("workspace_evidence"),
+        result.get("workspace_evidence"), result.get("check_results"),
     )
     return {
         "schema_version": 1,

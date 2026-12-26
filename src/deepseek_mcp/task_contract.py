@@ -5,6 +5,8 @@ import json
 import math
 from dataclasses import dataclass
 
+from .contract_verifier import ContractVerificationConfig, MAX_REPAIR_ATTEMPTS, MAX_VERIFICATION_TIMEOUT
+from .provider_routing import BASH_SANDBOX_MODES
 from .resource_budget import MAX_MUTATION_BYTES_PER_RUN, MAX_TOOL_CALLS_PER_RUN
 
 CONTRACT_VERSION = 1
@@ -139,7 +141,7 @@ def _validated_input(value: object) -> dict:
         raise ValueError("task contract must contain bounded JSON-compatible values") from None
     if len(encoded.encode("utf-8")) > MAX_CONTRACT_BYTES:
         raise ValueError(f"task contract exceeds {MAX_CONTRACT_BYTES} bytes")
-    return _mapping(value, "task contract", {"version", "intent", "permissions", "constraints", "limits"})
+    return _mapping(value, "task contract", {"version", "intent", "permissions", "constraints", "limits", "verification"})
 
 
 def _parse_intent(data: dict) -> str:
@@ -192,6 +194,26 @@ def _parse_limits(data: dict) -> tuple[int, int]:
     )
 
 
+def _parse_verification(data: dict) -> ContractVerificationConfig | None:
+    if "verification" not in data or data["verification"] is None:
+        return None
+    raw = _mapping(
+        data["verification"], "verification",
+        {"run_success_checks", "sandbox", "timeout_seconds", "max_repair_attempts"},
+    )
+    run_checks = raw.get("run_success_checks", False)
+    if not isinstance(run_checks, bool):
+        raise ValueError("verification.run_success_checks must be a boolean")
+    sandbox = raw.get("sandbox", "auto")
+    if not isinstance(sandbox, str) or sandbox not in BASH_SANDBOX_MODES:
+        raise ValueError(f"verification.sandbox must be one of: {', '.join(BASH_SANDBOX_MODES)}")
+    timeout = _bounded_integer(raw.get("timeout_seconds", 60), "verification.timeout_seconds", MAX_VERIFICATION_TIMEOUT)
+    repairs = raw.get("max_repair_attempts", 0)
+    if isinstance(repairs, bool) or not isinstance(repairs, int) or not 0 <= repairs <= MAX_REPAIR_ATTEMPTS:
+        raise ValueError(f"verification.max_repair_attempts must be between 0 and {MAX_REPAIR_ATTEMPTS}")
+    return ContractVerificationConfig(run_checks, sandbox, timeout, repairs)
+
+
 @dataclass(frozen=True)
 class TaskContract:
     version: int
@@ -205,6 +227,7 @@ class TaskContract:
     expected_outputs: tuple[str, ...]
     max_tool_calls: int
     max_mutation_bytes: int
+    verification: ContractVerificationConfig | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> "TaskContract":
@@ -213,10 +236,11 @@ class TaskContract:
         permissions = _parse_permissions(data, intent)
         constraints = _parse_constraints(data)
         limits = _parse_limits(data)
-        return cls(CONTRACT_VERSION, intent, *permissions, *constraints, *limits)
+        verification = _parse_verification(data)
+        return cls(CONTRACT_VERSION, intent, *permissions, *constraints, *limits, verification)
 
     def canonical_dict(self) -> dict:
-        return {
+        payload = {
             "version": self.version,
             "intent": self.intent,
             "permissions": {
@@ -235,6 +259,9 @@ class TaskContract:
                 "max_mutation_bytes": self.max_mutation_bytes,
             },
         }
+        if self.verification is not None:
+            payload["verification"] = self.verification.to_dict()
+        return payload
 
     def digest(self) -> str:
         import hashlib
