@@ -17,7 +17,15 @@ from .file_io import (
     read_workspace_text as _read_workspace_text,
 )
 from .file_identity import bounded_integer
+from .multimodal import format_image_tool_marker, is_image_path, read_workspace_image
 from .safe_regex import RegexPattern, SafeRegexError, compile_safe_regex
+from .tool_enhancements import (
+    apply_multi_edit,
+    apply_single_replacement,
+    format_read_output,
+    grep_lines_enhanced,
+    parse_grep_options,
+)
 from .resource_budget import MutationBudget, ResourceBudgetExceeded, apply_mutation, MUTATION_TOOL_NAMES, ensure_mutation_budget_for_tool
 from .safety import SandboxViolation
 from .policy_enforcement import bind_file_policy, check_tool_access
@@ -47,28 +55,19 @@ def _utf8_size(text: str) -> int:
         return MAX_WRITE_BYTES + 1
     return len(text.encode("utf-8", errors="replace"))
 
-def _slice_lines(text: str, args: dict) -> str:
-    if "offset" not in args and "limit" not in args:
-        return text
-    offset = bounded_integer(args.get("offset", 0), "offset", minimum=0)
-    raw_limit = args.get("limit")
-    limit = None if raw_limit is None else bounded_integer(
-        raw_limit, "limit", minimum=0
-    )
-    lines = text.splitlines()
-    end = offset + limit if limit is not None else len(lines)
-    return "\n".join(lines[offset:end])
-
 def _execute_read(args: dict, workspace: Path) -> str:
-    """读文件。args: {path: str, offset?: int, limit?: int}"""
+    """读文本或工作区图片。args: {path: str, offset?: int, limit?: int, numbered?: bool}"""
     path = args.get("path", "")
     if not isinstance(path, str) or not path:
         return "ERROR: missing required 'path' argument"
     try:
+        if is_image_path(path):
+            rel, mime, data = read_workspace_image(workspace, path)
+            return format_image_tool_marker(rel, mime, len(data))
         text, _identity = _read_workspace_text(
             workspace, path, reject_binary=True
         )
-        text = _slice_lines(text, args)
+        text = format_read_output(text, args)
     except WorkspaceFileNotFound:
         return f"ERROR: file not found: {path}"
     except (OSError, SandboxViolation, ToolInputError) as e:
@@ -131,36 +130,24 @@ def _read_edit_target(path: str, workspace: Path) -> tuple[str, FileIdentity]:
     except (OSError, ToolInputError) as exc:
         raise ToolInputError(f"failed to read {path}: {exc}") from exc
 
-def _build_replacement(
-    text: str, old: str, new: str, replace_all: bool, path: str
-) -> tuple[str, int]:
-    count = text.count(old)
-    if count == 0:
-        raise ToolInputError(f"old_string not found in {path}")
-    if count > 1 and not replace_all:
-        raise ToolInputError(
-            f"old_string appears {count} times in {path}. "
-            f"Use replace_all=true or provide more context to make it unique."
-        )
-    replacements = count if replace_all else 1
-    output_size = _utf8_size(text) + replacements * (
-        _utf8_size(new) - _utf8_size(old)
-    )
-    if output_size > MAX_WRITE_BYTES:
-        raise ToolInputError(f"edited content exceeds {MAX_WRITE_BYTES} bytes")
-    new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    return new_text, replacements
+def _apply_edit_args(text: str, args: dict, path: str) -> tuple[str, int]:
+    if "edits" in args:
+        if "old_string" in args or "new_string" in args:
+            raise ToolInputError("use either 'edits' or 'old_string'/'new_string', not both")
+        return apply_multi_edit(text, args["edits"], path, MAX_WRITE_BYTES)
+    _, old, new, replace_all = _parse_edit_request(args)
+    return apply_single_replacement(text, old, new, replace_all, path, MAX_WRITE_BYTES)
 
 def _execute_edit(
     args: dict, workspace: Path, mutation_budget: MutationBudget | None = None
 ) -> str:
-    """精确字符串替换。args: {path: str, old_string: str, new_string: str, replace_all?: bool}"""
+    """精确单处或多处原子字符串替换。"""
     try:
-        path, old, new, replace_all = _parse_edit_request(args)
+        path = args.get("path", "")
+        if not isinstance(path, str) or not path:
+            raise ToolInputError("missing required 'path' argument")
         text, identity = _read_edit_target(path, workspace)
-        new_text, replacements = _build_replacement(
-            text, old, new, replace_all, path
-        )
+        new_text, replacements = _apply_edit_args(text, args, path)
     except (SandboxViolation, ToolInputError) as exc:
         return f"ERROR: {exc}"
     try:
@@ -371,24 +358,20 @@ def _execute_notebook_edit(
         return f"ERROR: {exc}"
     return result + f" (total cells: {len(cells)})"
 
-def _grep_file(entry: WalkEntry, regex: RegexPattern, limit: int) -> list[str]:
+def _grep_file(
+    entry: WalkEntry, regex: RegexPattern, limit: int,
+    *, context_lines: int = 0, files_only: bool = False,
+) -> list[str]:
     data = entry.read_bytes(MAX_TEXT_FILE_BYTES)
     if b"\x00" in data[:8192]:
         return []
     lines = data.decode("utf-8", errors="replace").splitlines()
-    matches: list[str] = []
-    for line_number, line in enumerate(lines, 1):
-        if not regex.search(line):
-            continue
-        displayed = line[:MAX_GREP_LINE_CHARS]
-        if len(line) > MAX_GREP_LINE_CHARS:
-            displayed += "... [line truncated]"
-        matches.append(f"{entry.relative_to_workspace.as_posix()}:{line_number}: {displayed}")
-        if len(matches) >= limit:
-            break
-    return matches
+    return grep_lines_enhanced(
+        entry.relative_to_workspace.as_posix(), lines, regex, limit,
+        MAX_GREP_LINE_CHARS, context_lines=context_lines, files_only=files_only,
+    )
 
-def _parse_grep_request(args: dict, workspace: Path, policy=None) -> tuple[WorkspaceWalk, RegexPattern, int]:
+def _parse_grep_request(args: dict, workspace: Path, policy=None) -> tuple[WorkspaceWalk, RegexPattern, int, int, bool]:
     pattern = args.get("pattern", "")
     file_glob = args.get("glob", "**/*")
     if not isinstance(pattern, str) or not pattern:
@@ -401,11 +384,16 @@ def _parse_grep_request(args: dict, workspace: Path, policy=None) -> tuple[Works
     limit = bounded_integer(
         args.get("max_matches", 100), "max_matches", minimum=1, maximum=1000
     )
+    ignore_case, context_lines, files_only = parse_grep_options(args)
+    regex = compile_safe_regex(pattern)
+    if ignore_case:
+        regex = compile_safe_regex(f"(?i){pattern}")
     walk = WorkspaceWalk(base, workspace, file_glob, open_files=True, allowed_paths=policy.read_paths if policy is not None else None, denied_paths=policy.deny_paths if policy is not None else ())
-    return walk, compile_safe_regex(pattern), limit
+    return walk, regex, limit, context_lines, files_only
 
 def _scan_grep(
-    walk: WorkspaceWalk, regex: RegexPattern, limit: int
+    walk: WorkspaceWalk, regex: RegexPattern, limit: int,
+    *, context_lines: int = 0, files_only: bool = False,
 ) -> tuple[list[str], bool]:
     results: list[str] = []
     scanned = 0
@@ -417,7 +405,7 @@ def _scan_grep(
         if scanned > MAX_GREP_FILES:
             return results, True
         try:
-            results.extend(_grep_file(entry, regex, limit - len(results)))
+            results.extend(_grep_file(entry, regex, limit - len(results), context_lines=context_lines, files_only=files_only))
         except WorkspaceEntryTooLarge:
             incomplete = True
         if len(results) >= limit:
@@ -433,11 +421,11 @@ def _format_grep_result(results: list[str], pattern: str, truncated: bool) -> st
     header += " (results incomplete)" if truncated else ""
     return _truncate(header + ":\n" + "\n".join(results))
 def _execute_grep(args: dict, workspace: Path, policy=None) -> str:
-    """正则搜索文件内容。args: {pattern: str, path?: str, glob?: str, max_matches?: int}"""
+    """正则搜索文件内容。args: {pattern, path?, glob?, max_matches?, ignore_case?, context_lines?, files_only?}"""
     try:
-        walk, regex, limit = _parse_grep_request(args, workspace, policy)
+        walk, regex, limit, context_lines, files_only = _parse_grep_request(args, workspace, policy)
         with walk:
-            results, match_limit = _scan_grep(walk, regex, limit)
+            results, match_limit = _scan_grep(walk, regex, limit, context_lines=context_lines, files_only=files_only)
             traversal_limit = walk.truncated
     except (SandboxViolation, ToolInputError, SafeRegexError) as exc:
         return f"ERROR: {exc}"

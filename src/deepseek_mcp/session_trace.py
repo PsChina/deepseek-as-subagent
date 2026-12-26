@@ -125,11 +125,24 @@ def _trace_action(call: dict, outputs: dict[str, str]) -> dict:
     return {"tool": name, "target": target, "status": "error" if is_err else "ok", "output": summary}
 
 
+def _user_summary_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            item.get("text", "") if isinstance(item, dict) and item.get("type") == "text"
+            else "[image]" if isinstance(item, dict) and item.get("type") == "image_url"
+            else ""
+            for item in content
+        ]
+        return " ".join(part for part in parts if part)
+    return ""
+
+
 def _render_trace_entry(index: int, message: dict, outputs: dict[str, str]) -> dict | None:
     role = message.get("role")
     if role == "user":
-        content = message.get("content") if isinstance(message.get("content"), str) else ""
-        return {"index": index, "role": "user", "summary": clip_text(content, 240)}
+        return {"index": index, "role": "user", "summary": clip_text(_user_summary_text(message.get("content")), 240)}
     if role != "assistant":
         return None
     entry: dict = {"index": index, "role": "assistant"}

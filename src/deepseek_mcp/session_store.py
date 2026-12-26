@@ -70,8 +70,24 @@ def messages_digest(messages: list[dict]) -> str:
     return hashlib.sha256(_encode_json(messages)).hexdigest()
 
 
+def _sanitize_content_parts(parts: list) -> tuple[list, bool]:
+    cleaned: list = []
+    truncated = False
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            cleaned.append({"type": "text", "text": "[deepseek-mcp: image payload omitted from stored transcript]"})
+            truncated = True
+        elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) and len(part["text"]) > MAX_STORED_CONTENT_CHARS:
+            omitted = len(part["text"]) - MAX_STORED_CONTENT_CHARS
+            cleaned.append({**part, "text": part["text"][:MAX_STORED_CONTENT_CHARS] + f"\n[deepseek-mcp: {omitted} characters omitted]"})
+            truncated = True
+        else:
+            cleaned.append(part)
+    return cleaned, truncated
+
+
 def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
-    """Copy messages, shortening oversized text so one huge tool output cannot bloat disk."""
+    """Copy messages, shortening oversized text and stripping raw image base64."""
     truncated = False
     stored = []
     for message in messages:
@@ -81,6 +97,10 @@ def storable_messages(messages: list[dict]) -> tuple[list[dict], bool]:
             message = {**message, "content": content[:MAX_STORED_CONTENT_CHARS]
                        + f"\n[deepseek-mcp: {omitted} characters omitted from stored transcript]"}
             truncated = True
+        elif isinstance(content, list):
+            parts, part_truncated = _sanitize_content_parts(content)
+            message = {**message, "content": parts}
+            truncated = truncated or part_truncated
         stored.append(message)
     return stored, truncated
 
