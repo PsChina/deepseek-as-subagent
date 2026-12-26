@@ -17,8 +17,21 @@ from .workspace_guard import configure_workspace_identity
 from .provider_settings import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     is_deepseek_endpoint as _is_deepseek_endpoint,
+    is_http_endpoint as _is_http_endpoint,
+    is_loopback_endpoint as _is_loopback_endpoint,
+    parse_base_url as _parse_base_url,
+    validate_base_url as _validate_base_url,
     validate_max_output_tokens as _validate_max_output_tokens,
     validate_max_total_tokens as _validate_max_total_tokens,
+    validate_url_authority as _validate_url_authority,
+)
+from .provider_routing import (
+    SlotProviderConfig,
+    load_slot_override as _load_slot_override,
+    validate_bash_sandbox as _validate_bash_sandbox,
+    validate_sandbox_docker_image as _validate_sandbox_docker_image,
+    validate_slot_credential_storage as _validate_slot_credential_storage,
+    validate_stream_flag as _validate_stream_flag,
 )
 CONFIG_PATH = Path.home() / ".deepseek-mcp" / "config.json"
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -42,6 +55,8 @@ CONFIG_KEYS = frozenset({
     "api_key", "workspace",
     "model",  # legacy single-model config; accepted for upgrade compatibility
     "flash", "pro", "flash_reasoning_effort", "pro_reasoning_effort",
+    "flash_base_url", "pro_base_url", "flash_api_key_env", "pro_api_key_env",
+    "flash_api_key", "pro_api_key", "stream", "bash_sandbox", "sandbox_docker_image",
     "_reasoning_effort_options",  # installer hint only; ignored by runtime
     "max_turns", "max_output_tokens", "max_total_tokens", "max_run_seconds",
     "allowed_tools", "base_url",
@@ -150,6 +165,7 @@ def _load_data() -> dict:
 
 
 def _validate_credential_storage(data: dict) -> None:
+    _validate_slot_credential_storage(data)
     configured = data.get("api_key", "")
     if (
         os.name == "nt"
@@ -162,26 +178,6 @@ def _validate_credential_storage(data: dict) -> None:
             "from config.json and set OPENAI_API_KEY or DEEPSEEK_API_KEY "
             "in the process environment"
         )
-
-
-def _is_http_endpoint(value: object) -> bool:
-    try:
-        _value, parsed, _hostname = _parse_base_url(value)
-    except RuntimeError:
-        return False
-    return parsed.scheme.lower() == "http"
-
-
-def _is_loopback_endpoint(value: object) -> bool:
-    try:
-        _value, parsed, hostname = _parse_base_url(value)
-    except RuntimeError:
-        return False
-    return bool(
-        parsed.scheme.lower() in {"http", "https"}
-        and hostname
-        and hostname.lower() in {"localhost", "127.0.0.1", "::1"}
-    )
 
 
 def _configured_api_key(data: dict) -> str:
@@ -344,37 +340,6 @@ def _load_reasoning_efforts(data: dict) -> tuple[str, str]:
     )
 
 
-def _parse_base_url(value: object):
-    if not isinstance(value, str) or not value:
-        raise RuntimeError("base_url must be a non-empty string")
-    if value != value.strip() or any(ord(char) < 32 for char in value):
-        raise RuntimeError("base_url must not contain whitespace or control characters")
-    try:
-        parsed = urlsplit(value)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError as exc:
-        raise RuntimeError(f"base_url is invalid: {exc}") from exc
-    return value, parsed, hostname
-
-
-def _validate_url_authority(parsed, hostname: str | None) -> None:
-    if not hostname:
-        raise RuntimeError("base_url must contain a host and no user credentials")
-    if parsed.username is not None or parsed.password is not None:
-        raise RuntimeError("base_url must contain a host and no user credentials")
-    if parsed.query or parsed.fragment:
-        raise RuntimeError("base_url must not contain a query or fragment")
-
-
-def _validate_base_url(value: object) -> str:
-    value, parsed, hostname = _parse_base_url(value)
-    _validate_url_authority(parsed, hostname)
-    if parsed.scheme.lower() in {"http", "https"}:
-        return value
-    raise RuntimeError("base_url must use HTTP or HTTPS")
-
-
 @dataclass(repr=False)
 class Config:
     api_key: str
@@ -397,6 +362,12 @@ class Config:
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     effective_policy: EffectivePolicy | None = field(default=None, repr=False)
     max_total_tokens: int | None = None
+    stream: bool = False
+    stream_explicit: bool = field(default=False, repr=False)
+    flash_provider: SlotProviderConfig | None = field(default=None, repr=False)
+    pro_provider: SlotProviderConfig | None = field(default=None, repr=False)
+    bash_sandbox: str = "trusted_host"
+    sandbox_docker_image: str | None = None
 
     def __post_init__(self) -> None:
         if is_unsafe_workspace_root(self.workspace):
@@ -421,6 +392,10 @@ class Config:
         self.max_output_tokens = _validate_max_output_tokens(self.max_output_tokens)
         if self.max_total_tokens is not None:
             self.max_total_tokens = _validate_max_total_tokens(self.max_total_tokens)
+        self.stream = _validate_stream_flag(self.stream)
+        self.bash_sandbox = _validate_bash_sandbox(self.bash_sandbox)
+        if self.sandbox_docker_image is not None:
+            self.sandbox_docker_image = _validate_sandbox_docker_image(self.sandbox_docker_image)
         self.max_run_seconds = _validate_max_run_seconds(self.max_run_seconds)
         if self.delegation_capability not in {"coding", "readonly"}: raise RuntimeError("invalid delegation capability")
         if self.effective_policy is not None:
@@ -445,28 +420,30 @@ class Config:
     def _from_data(cls, data: dict, credential: str) -> "Config":
         flash_model, pro_model = _load_model_slots(data)
         flash_effort, pro_effort = _load_reasoning_efforts(data)
+        base_url = data.get("base_url", "https://api.deepseek.com")
+        stream_explicit = "stream" in data
+        stream = _validate_stream_flag(data["stream"]) if stream_explicit else _is_deepseek_endpoint(base_url)
         return cls(
             credential,
             workspace=_load_workspace(data),
             model=flash_model,
             max_turns=_load_max_turns(data),
-            max_output_tokens=_validate_max_output_tokens(
-                data.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
-            ),
-            max_run_seconds=_validate_max_run_seconds(
-                data.get("max_run_seconds", DEFAULT_MAX_RUN_SECONDS)
-            ),
+            max_output_tokens=_validate_max_output_tokens(data.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)),
+            max_run_seconds=_validate_max_run_seconds(data.get("max_run_seconds", DEFAULT_MAX_RUN_SECONDS)),
             allowed_tools=_load_allowed_tools(data),
-            base_url=data.get("base_url", "https://api.deepseek.com"),
+            base_url=base_url,
             flash_model=flash_model,
             pro_model=pro_model,
             reasoning_effort=flash_effort,
             flash_reasoning_effort=flash_effort,
             pro_reasoning_effort=pro_effort,
-            max_total_tokens=(
-                _validate_max_total_tokens(data["max_total_tokens"])
-                if "max_total_tokens" in data else None
-            ),
+            max_total_tokens=_validate_max_total_tokens(data["max_total_tokens"]) if "max_total_tokens" in data else None,
+            stream=stream,
+            stream_explicit=stream_explicit,
+            flash_provider=_load_slot_override(data, "flash", _validate_base_url),
+            pro_provider=_load_slot_override(data, "pro", _validate_base_url),
+            bash_sandbox=_validate_bash_sandbox(data.get("bash_sandbox", "trusted_host")),
+            sandbox_docker_image=_validate_sandbox_docker_image(data["sandbox_docker_image"]) if "sandbox_docker_image" in data else None,
         )
 
     @classmethod
@@ -479,10 +456,12 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         data = _load_data()
-        base_url = _validate_base_url(
-            data.get("base_url", "https://api.deepseek.com")
-        )
-        return cls._from_data(
-            data,
-            _load_api_key(data, base_url),
-        )
+        base_url = _validate_base_url(data.get("base_url", "https://api.deepseek.com"))
+        has_slot_url = "flash_base_url" in data or "pro_base_url" in data
+        try:
+            credential = _load_api_key(data, base_url)
+        except RuntimeError:
+            if not has_slot_url:
+                raise
+            credential = ""
+        return cls._from_data(data, credential)
