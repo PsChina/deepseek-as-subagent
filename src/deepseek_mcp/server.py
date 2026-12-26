@@ -37,6 +37,7 @@ from .session_runner import ORIGIN, active_session_ids, append_session_hint, mak
 from .tool_extensions import register_extension_tools
 from .execution_profile import CODING_PROFILE, READONLY_PROFILE, ExecutionProfile, configure_delegation
 from .host_instructions import HOST_INSTRUCTIONS as _HOST_INSTRUCTIONS
+from .mcp_progress import PROGRESS_REPORTER, ProgressReporter, has_progress_token, wait_with_progress
 from .job_manager import DeepSeekJobManager, JobBusy, JobError, validate_delegation_input
 from .model_selection import ModelChoice, resolve_profile
 from .private_logging import PrivateBoundedLogStream
@@ -227,18 +228,17 @@ def _consume_cancelled_worker(worker: asyncio.Task) -> None:
     except BaseException:
         pass
 
-async def _run_sync_cancellable(full_task: str, config: Config) -> dict:
+async def _run_sync_cancellable(full_task: str, config: Config, ctx: Context | None = None) -> dict:
     cancel_event = Event()
+    reporter = ProgressReporter(config.max_turns) if has_progress_token(ctx) else None
+    token = PROGRESS_REPORTER.set(reporter) if reporter is not None else None
     worker = asyncio.create_task(
-        asyncio.to_thread(
-            job_manager.run_sync,
-            full_task,
-            config,
-            cancel_event,
-        )
+        asyncio.to_thread(job_manager.run_sync, full_task, config, cancel_event)
     )
     worker.add_done_callback(_consume_cancelled_worker)
     try:
+        if reporter is not None:
+            return await wait_with_progress(worker, ctx, reporter)
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         cancel_event.set()
@@ -258,10 +258,13 @@ async def _run_sync_cancellable(full_task: str, config: Config) -> dict:
                 )
                 raise MutationOutcomeCancelled(message, tuple(records)) from None
         raise
+    finally:
+        if token is not None:
+            PROGRESS_REPORTER.reset(token)
 
-async def _delegate_with_config(full_task: str, config: Config, task_len: int) -> str:
+async def _delegate_with_config(full_task: str, config: Config, task_len: int, ctx: Context | None = None) -> str:
     try:
-        result = await _run_sync_cancellable(full_task, config)
+        result = await _run_sync_cancellable(full_task, config, ctx)
     except JobBusy as e:
         return f"ERROR: DeepSeek execution busy: {e}"
     except JobError as e:
@@ -296,7 +299,7 @@ async def _delegate(
         return str(e)
     token = ORIGIN.set(make_origin(conversation_id, label, ctx, model_choice=model)) if ORIGIN.get() is None else None
     try:
-        return await _delegate_with_config(full_task, config, len(task))
+        return await _delegate_with_config(full_task, config, len(task), ctx)
     finally:
         if token is not None:
             ORIGIN.reset(token)

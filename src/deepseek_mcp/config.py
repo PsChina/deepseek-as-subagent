@@ -18,6 +18,7 @@ from .provider_settings import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     is_deepseek_endpoint as _is_deepseek_endpoint,
     validate_max_output_tokens as _validate_max_output_tokens,
+    validate_max_total_tokens as _validate_max_total_tokens,
 )
 CONFIG_PATH = Path.home() / ".deepseek-mcp" / "config.json"
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -34,36 +35,17 @@ DEFAULT_MAX_TURNS = 50
 MAX_TURNS = 100
 DEFAULT_MAX_RUN_SECONDS = 5 * 60 * 60
 HARD_MAX_RUN_SECONDS = 48 * 60 * 60
-DEFAULT_ALLOWED_TOOLS = [
-    "Read",
-    "Write",
-    "Edit",
-    "Bash",
-    "Glob",
-    "Grep",
-    "NotebookEdit",
-]
-KNOWN_TOOLS = frozenset(
-    {"Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"}
-)
+DEFAULT_ALLOWED_TOOLS = ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"]
+KNOWN_TOOLS = frozenset(DEFAULT_ALLOWED_TOOLS)
 MUTATION_TOOLS = frozenset({"Write", "Edit", "NotebookEdit"})
-CONFIG_KEYS = frozenset(
-    {
-        "api_key",
-        "workspace",
-        "model",  # legacy single-model config; accepted for upgrade compatibility
-        "flash",
-        "pro",
-        "flash_reasoning_effort",
-        "pro_reasoning_effort",
-        "_reasoning_effort_options",  # installer hint only; ignored by runtime
-        "max_turns",
-        "max_output_tokens",
-        "max_run_seconds",
-        "allowed_tools",
-        "base_url",
-    }
-)
+CONFIG_KEYS = frozenset({
+    "api_key", "workspace",
+    "model",  # legacy single-model config; accepted for upgrade compatibility
+    "flash", "pro", "flash_reasoning_effort", "pro_reasoning_effort",
+    "_reasoning_effort_options",  # installer hint only; ignored by runtime
+    "max_turns", "max_output_tokens", "max_total_tokens", "max_run_seconds",
+    "allowed_tools", "base_url",
+})
 logger = logging.getLogger(__name__)
 
 def _validate_private_directory(path: Path) -> None:
@@ -414,6 +396,7 @@ class Config:
     pro_reasoning_effort: str = PROVIDER_DEFAULT_REASONING_EFFORT
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     effective_policy: EffectivePolicy | None = field(default=None, repr=False)
+    max_total_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if is_unsafe_workspace_root(self.workspace):
@@ -436,6 +419,8 @@ class Config:
         self.base_url = _validate_base_url(self.base_url)
         self.max_turns = _validate_max_turns(self.max_turns)
         self.max_output_tokens = _validate_max_output_tokens(self.max_output_tokens)
+        if self.max_total_tokens is not None:
+            self.max_total_tokens = _validate_max_total_tokens(self.max_total_tokens)
         self.max_run_seconds = _validate_max_run_seconds(self.max_run_seconds)
         if self.delegation_capability not in {"coding", "readonly"}: raise RuntimeError("invalid delegation capability")
         if self.effective_policy is not None:
@@ -478,6 +463,10 @@ class Config:
             reasoning_effort=flash_effort,
             flash_reasoning_effort=flash_effort,
             pro_reasoning_effort=pro_effort,
+            max_total_tokens=(
+                _validate_max_total_tokens(data["max_total_tokens"])
+                if "max_total_tokens" in data else None
+            ),
         )
 
     @classmethod

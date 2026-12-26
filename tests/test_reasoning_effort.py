@@ -98,7 +98,11 @@ class ReasoningEffortRequestTests(unittest.TestCase):
         self.assertEqual(_request_arguments(settings, self.messages, [])["max_tokens"], 512)
 
     def test_child_rejects_invalid_output_limit_before_network_call(self) -> None:
-        for value in (0, -1, 16385, True, "1024"):
+        self.assertEqual(
+            _request_arguments({"model": "local", "max_output_tokens": 65536}, self.messages, [])["max_tokens"],
+            65536,
+        )
+        for value in (0, -1, 65537, True, "1024"):
             with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "max_output_tokens"):
                 _request_arguments({"model": "local", "max_output_tokens": value}, self.messages, [])
 

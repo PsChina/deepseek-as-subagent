@@ -8,12 +8,19 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .agent_parallel import (
+    MAX_PARALLEL_READONLY_TOOLS,
+    READONLY_PARALLEL_TOOLS,
+    execute_readonly_chunk,
+    readonly_chunk_end,
+)
 from .agent_steering import (_append_control_messages, _append_skipped_tool_responses,
     _append_steering_update, _poll_control_messages)
 from .agent_prompt import SYSTEM_PROMPT_TEMPLATE
 from .bash_outcome import BashOutcome, record_bash_result
 from .config import Config
 from .hard_deadline import Deadline, HardDeadline
+from .mcp_progress import report_agent_progress
 from .mutation_outcome import (
     MutationAccumulator,
     MutationRecord,
@@ -199,6 +206,7 @@ def _run_turn(state: _AgentState, turn: int) -> dict | None:
         deadline=state.deadline,
     )
     message = _record_response(state, response, request_bytes)
+    report_agent_progress(state, turn + 1)
     _check_cancel(state.controls.cancel)
     if not message.tool_calls:
         return _finalize_or_steer(state, message, turn)
@@ -229,11 +237,16 @@ def _record_response(state: _AgentState, response, request_bytes: int = 0):
     state.last_request_bytes = request_bytes
     if max(
         state.prompt_tokens + state.completion_tokens, state.budget_tokens
-    ) > MAX_TOTAL_TOKENS_PER_RUN:
+    ) > _token_budget_limit(state):
         raise AgentBudgetExceeded("run token budget exceeded")
     state.messages.append(assistant_message)
     _enforce_history_budget(state.messages)
     return message
+
+
+def _token_budget_limit(state: _AgentState) -> int:
+    configured = getattr(state.config, "max_total_tokens", None)
+    return MAX_TOTAL_TOKENS_PER_RUN if configured is None else configured
 
 
 def _ensure_token_budget_available(state: _AgentState) -> None:
@@ -241,7 +254,7 @@ def _ensure_token_budget_available(state: _AgentState) -> None:
         state.prompt_tokens + state.completion_tokens,
         getattr(state, "budget_tokens", 0),
     )
-    if metered >= MAX_TOTAL_TOKENS_PER_RUN:
+    if metered >= _token_budget_limit(state):
         raise AgentBudgetExceeded("run token budget exhausted")
 
 
@@ -256,7 +269,7 @@ def _ensure_request_budget(state: _AgentState, request_bytes: int) -> None:
         getattr(state, "last_prompt_tokens", 0) + _estimate_tokens(growth),
     )
     reserved = prompt + getattr(state.config, "max_output_tokens", MAX_OUTPUT_TOKENS_PER_REQUEST)
-    if reserved > MAX_TOTAL_TOKENS_PER_RUN - used:
+    if reserved > _token_budget_limit(state) - used:
         raise AgentBudgetExceeded("run token budget cannot cover another provider request")
 
 
@@ -337,20 +350,43 @@ def _build_result(state: _AgentState, content: str | None, turn: int) -> dict:
     }
 
 
+def _execute_readonly_batch(state: _AgentState, batch, turn: int) -> None:
+    max_bash_timeout = max(1, int(_remaining_seconds(state.deadline)))
+    state.tool_calls += len(batch)
+    results = execute_readonly_chunk(
+        batch, turn, state.config, execute_one=_execute_one_tool,
+        execution_lease_fd=state.execution_lease_fd,
+        mutation_budget=state.mutation_budget,
+        max_bash_timeout=max_bash_timeout,
+        cancel_signal=state.controls.cancel,
+        deadline=state.deadline,
+        outcome_reporter=state.mutations.add,
+    )
+    for call, result in zip(batch, results):
+        state.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+    _enforce_history_budget(state.messages)
+    _checkpoint(state)
+    report_agent_progress(state, turn + 1)
+    _check_cancel(state.controls.cancel)
+
+
 def _execute_planned_tools(state: _AgentState, tool_calls, turn: int) -> None:
     _check_cancel(state.controls.cancel)
     _validate_tool_batch(state, tool_calls)
-    updates = _poll_control_messages(state.controls.poll)
-    if updates:
-        _steer_before_tools(state, tool_calls, updates)
-        return
-    for index, tool_call in enumerate(tool_calls):
+    index = 0
+    while index < len(tool_calls):
         _check_cancel(state.controls.cancel)
         updates = _poll_control_messages(state.controls.poll)
         if updates:
             _steer_before_tools(state, tool_calls[index:], updates)
             return
-        _execute_and_record_tool(state, tool_call, turn)
+        chunk_end = readonly_chunk_end(tool_calls, index)
+        if chunk_end - index > 1:
+            _execute_readonly_batch(state, tool_calls[index:chunk_end], turn)
+            index = chunk_end
+        else:
+            _execute_and_record_tool(state, tool_calls[index], turn)
+            index += 1
 
 
 def _steer_before_tools(state: _AgentState, tool_calls, updates: list[str]) -> None:
@@ -391,6 +427,7 @@ def _execute_and_record_tool(state: _AgentState, tool_call, turn: int) -> None:
     )
     _enforce_history_budget(state.messages)
     _checkpoint(state)
+    report_agent_progress(state, turn + 1)
     _check_cancel(state.controls.cancel)
 
 
